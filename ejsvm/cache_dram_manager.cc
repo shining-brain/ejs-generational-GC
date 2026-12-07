@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <linux/perf_event.h>
 #endif
@@ -48,10 +49,20 @@ long long generational_alloc_count = 0;
 long long generational_alloc_bytes = 0;
 long long generational_forward_count = 0;
 
+#ifdef SURVIVAL_PROF
+// Survival rate (bytes include header + alignment)
+long long survival_alloc_objs = 0, survival_alloc_bytes = 0;   // allocated in the young work area
+long long survival_seen_objs = 0, survival_seen_bytes = 0;     // of those, allocated before the last minor GC
+long long survival_copied_objs = 0, survival_copied_bytes = 0; // copied out of young by a minor GC
+#endif
+
 // Performance profiling: overall timing
 long long total_gc_full_wall_time = 0;
 long long total_gc_full_cpu_time = 0;
 struct timespec program_start_wall_time;
+#include <sys/resource.h>
+static long run_start_minflt = 0;  // PREFAULT_CHECK_MINFLT: page faults when the timer starts
+
 struct timespec program_end_wall_time;
 struct timespec program_start_cpu_time;
 struct timespec program_end_cpu_time;
@@ -65,6 +76,10 @@ int gc_pmu_fd_instructions = -1;
 long long total_gc_cache_misses = 0;
 long long total_gc_cache_references = 0;
 long long total_gc_instructions = 0;
+// Always-on counters: snapshot at each GC-window start (to derive GC-window totals).
+long long gc_pmu_snap_misses = 0;
+long long gc_pmu_snap_references = 0;
+long long gc_pmu_snap_instructions = 0;
 int gc_pmu_sampled_gc_count = 0;
 int gc_pmu_init_errno = 0;
 int gc_pmu_perf_event_paranoid = -999;
@@ -118,6 +133,29 @@ static int gc_open_hw_cache_counter(int cache_id, int op_id, int result_id)
 #endif
 }
 
+/* Open a raw core-PMU event by its (event_select | umask<<8) encoding.
+ * Used for L2 events that have no generic perf alias (Skylake-SP / W-2235):
+ *   0x1FF1 = L2_LINES_IN.ALL              (lines filled into L2 = pollution)
+ *   0x2224 = L2_RQSTS.RFO_MISS            (store/RFO L2 misses = write pollution)
+ *   0x2124 = L2_RQSTS.DEMAND_DATA_RD_MISS (demand-load L2 read misses) */
+static int gc_open_raw_counter(unsigned long long config)
+{
+#ifdef __linux__
+    struct perf_event_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_RAW;
+    attr.size = sizeof(attr);
+    attr.config = config;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    return gc_perf_event_open(&attr, 0, -1, -1, 0);
+#else
+    (void) config;
+    return -1;
+#endif
+}
+
 static int gc_read_perf_event_paranoid(void)
 {
 #ifdef __linux__
@@ -151,27 +189,22 @@ static void gc_pmu_init_once(void)
     int saved_errno = 0;
     gc_pmu_perf_event_paranoid = gc_read_perf_event_paranoid();
 
-    gc_pmu_fd_cache_misses = gc_open_hw_counter(PERF_COUNT_HW_CACHE_MISSES);
-    if (gc_pmu_fd_cache_misses < 0) {
-        if (errno != 0)
-            saved_errno = errno;
-        gc_pmu_fd_cache_misses = gc_open_hw_cache_counter(
-            PERF_COUNT_HW_CACHE_LL,
-            PERF_COUNT_HW_CACHE_OP_READ,
-            PERF_COUNT_HW_CACHE_RESULT_MISS);
-    }
+    /* Measure L2 (private, per-core) cache behaviour: the young generation
+     * lives in L2, so pollution = old-space lines filled into L2. We reuse the
+     * three counter slots for the three L2 raw events (event_select|umask<<8):
+     *   misses     -> L2_LINES_IN.ALL              (0x1FF1) total pollution
+     *   references -> L2_RQSTS.RFO_MISS            (0x2224) write (store/RFO) pollution
+     *   instructions-> L2_RQSTS.DEMAND_DATA_RD_MISS (0x2124) demand read misses
+     * Only 4 general-purpose PMCs exist, so keep it at 3 events (no multiplexing). */
+    gc_pmu_fd_cache_misses     = gc_open_raw_counter(0x1FF1ULL);
+    if (gc_pmu_fd_cache_misses < 0 && errno != 0)
+        saved_errno = errno;
 
-    gc_pmu_fd_cache_references = gc_open_hw_counter(PERF_COUNT_HW_CACHE_REFERENCES);
-    if (gc_pmu_fd_cache_references < 0) {
-        if (errno != 0)
-            saved_errno = errno;
-        gc_pmu_fd_cache_references = gc_open_hw_cache_counter(
-            PERF_COUNT_HW_CACHE_LL,
-            PERF_COUNT_HW_CACHE_OP_READ,
-            PERF_COUNT_HW_CACHE_RESULT_ACCESS);
-    }
+    gc_pmu_fd_cache_references = gc_open_raw_counter(0x2224ULL);
+    if (gc_pmu_fd_cache_references < 0 && errno != 0)
+        saved_errno = errno;
 
-    gc_pmu_fd_instructions = gc_open_hw_counter(PERF_COUNT_HW_INSTRUCTIONS);
+    gc_pmu_fd_instructions     = gc_open_raw_counter(0x2124ULL);
     if (gc_pmu_fd_instructions < 0 && errno != 0)
         saved_errno = errno;
 
@@ -180,6 +213,19 @@ static void gc_pmu_init_once(void)
                         gc_pmu_fd_instructions >= 0);
     if (!gc_pmu_supported)
         gc_pmu_init_errno = saved_errno;
+    if (gc_pmu_supported) {
+        /* Enable counters ONCE, for the whole program run (always-on). GC-window
+         * totals are derived from snapshots at GC boundaries; whole-program totals
+         * are read at exit; mutator = whole - GC-window (same PMU-on condition, so
+         * the per-GC read overhead is present in both and cancels on subtraction). */
+        int fds[3] = { gc_pmu_fd_cache_misses, gc_pmu_fd_cache_references, gc_pmu_fd_instructions };
+        for (int i = 0; i < 3; i++) {
+            if (fds[i] >= 0) {
+                ioctl(fds[i], PERF_EVENT_IOC_RESET, 0);
+                ioctl(fds[i], PERF_EVENT_IOC_ENABLE, 0);
+            }
+        }
+    }
 #else
     gc_pmu_supported = 0;
 #endif
@@ -213,22 +259,39 @@ static inline long long gc_pmu_counter_stop_and_read(int fd)
 #endif
 }
 
+/* Read a still-running (enabled) counter without disabling it. Used by the
+ * always-on / snapshot scheme so counting continues across GC boundaries. */
+static inline long long gc_pmu_counter_read(int fd)
+{
+#ifdef __linux__
+    long long value = 0;
+    if (fd < 0)
+        return 0;
+    if (read(fd, &value, sizeof(value)) != (ssize_t) sizeof(value))
+        return 0;
+    return value;
+#else
+    (void) fd;
+    return 0;
+#endif
+}
+
 static void gc_pmu_start_window(void)
 {
     if (!gc_pmu_supported)
         return;
-    gc_pmu_counter_start(gc_pmu_fd_cache_misses);
-    gc_pmu_counter_start(gc_pmu_fd_cache_references);
-    gc_pmu_counter_start(gc_pmu_fd_instructions);
+    gc_pmu_snap_misses      = gc_pmu_counter_read(gc_pmu_fd_cache_misses);
+    gc_pmu_snap_references   = gc_pmu_counter_read(gc_pmu_fd_cache_references);
+    gc_pmu_snap_instructions = gc_pmu_counter_read(gc_pmu_fd_instructions);
 }
 
 static void gc_pmu_stop_window(void)
 {
     if (!gc_pmu_supported)
         return;
-    total_gc_cache_misses += gc_pmu_counter_stop_and_read(gc_pmu_fd_cache_misses);
-    total_gc_cache_references += gc_pmu_counter_stop_and_read(gc_pmu_fd_cache_references);
-    total_gc_instructions += gc_pmu_counter_stop_and_read(gc_pmu_fd_instructions);
+    total_gc_cache_misses     += gc_pmu_counter_read(gc_pmu_fd_cache_misses)     - gc_pmu_snap_misses;
+    total_gc_cache_references += gc_pmu_counter_read(gc_pmu_fd_cache_references) - gc_pmu_snap_references;
+    total_gc_instructions     += gc_pmu_counter_read(gc_pmu_fd_instructions)     - gc_pmu_snap_instructions;
     gc_pmu_sampled_gc_count++;
 }
 
@@ -297,6 +360,10 @@ private:
         
         dram_space.free += align_bytes;
         dram_space.available_bytes -= align_bytes;
+#ifdef SURVIVAL_PROF
+        survival_copied_objs++;
+        survival_copied_bytes += align_bytes;
+#endif
 
         // set forwarding pointer in cache space object header
         ((object_header *)ptr)->forwarding_pointer = (uintptr_t)(new_obj_hdr + 1);
@@ -310,8 +377,17 @@ public:
     static constexpr bool is_hcg_mutator = false;
 
 
+#ifdef CHENEY_INLINE_EDGE
+    // Test switch: keep the slow path (copy) out of line, so the fast path of
+    // process_edge below can be inlined into the object scan loop.
+#define CHENEY_EDGE_INLINE inline __attribute__((always_inline))
+#define CHENEY_FORWARD_ATTR __attribute__((noinline))
+#else
+#define CHENEY_EDGE_INLINE
+#define CHENEY_FORWARD_ATTR
+#endif
     //ptr point to payload
-    static uintptr_t forward(uintptr_t ptr) {
+    static CHENEY_FORWARD_ATTR uintptr_t forward(uintptr_t ptr) {
         generational_forward_count++;  // Count forwarding operations
         
         // if (ptr == 0)
@@ -341,7 +417,7 @@ public:
 
 
     //this function move the object from cache space to dram space, but just move, not update the references
-    static void process_edge(JSValue &v) {
+    static CHENEY_EDGE_INLINE void process_edge(JSValue &v) {
         // Fast path: check if it's an immediate value first (most common in registers)
         if (is_fixnum(v) || is_special(v))
             return;
@@ -364,7 +440,7 @@ public:
         PTag tag = get_ptag(v);
         v = put_ptag(to, tag);
     }
-    static void process_edge(void *&p) {
+    static CHENEY_EDGE_INLINE void process_edge(void *&p) {
         uintptr_t ptr = (uintptr_t) p;
 
         // Fast path: most void* pointers in function table point to DRAM
@@ -467,7 +543,12 @@ public:
             process_edge(p[i]);
     }
 
+#ifdef CHENEY_WEAK_FIX
+    // weak_clear() may bring back objects; scan what they point to.
+    static void process_mark_stack() { scavenge(); }
+#else
     static void process_mark_stack() {}
+#endif
 
     static void process_edge_ex_ptr_array(void **&array, size_t size) {
         if (array == NULL)
@@ -488,12 +569,19 @@ public:
         // }
     }
 
+#ifdef CHENEY_WEAK_FIX
+    // Test switch: weak edges stay weak, as in copy-collector.cc and GiY.
+    // weak_clear() later keeps and updates the ones that are still alive.
+    static void process_weak_edge(JSValue &v) { (void) v; }
+    static void process_weak_edge(void *&p) { (void) p; }
+#else
     static void process_weak_edge(JSValue &v) {
         process_edge(v);
     }
     static void process_weak_edge(void *&p) {
         process_edge(p);
     }
+#endif
 
 
 
@@ -807,6 +895,21 @@ void space_init(size_t bytes, size_t threshold_bytes)
     dram_space.total_size = bytes;
     dram_space.available_bytes = bytes;
     dram_space.end = dram_space.begin + dram_space.total_size;
+#ifdef OLD_PREFAULT
+    // Experiment: map old-space pages before the program starts (EJS_PREFAULT_MB).
+    if (getenv("EJS_PREFAULT_MB")) {
+        size_t prefault_bytes = (size_t) atol(getenv("EJS_PREFAULT_MB")) * 1024 * 1024;
+        uintptr_t prefault_begin = dram_space.begin & ~(uintptr_t) 4095;
+        if (madvise((void *) prefault_begin, prefault_bytes, 23 /* MADV_POPULATE_WRITE */) != 0)
+            perror("madvise(old prefault)");
+    }
+    // Experiment: start the old space at a 64-byte boundary + EJS_OLD_OFFSET.
+    if (getenv("EJS_OLD_OFFSET")) {
+        dram_space.free = ((dram_space.begin + 63) & ~(uintptr_t) 63) + (uintptr_t) atol(getenv("EJS_OLD_OFFSET"));
+        dram_space.current = dram_space.free;
+        dram_space.available_bytes = dram_space.end - dram_space.free;
+    }
+#endif
 
         printf("Now we are using cache_cheney GC. Cache DRAM Manager initialized: Cache size %d Mbytes, DRAM size %zu Mbytes\n",
             cache_space.total_size / (1024 * 1024), dram_space.total_size / (1024 * 1024));
@@ -858,6 +961,12 @@ void *space_alloc(uintptr_t request_bytes, cell_type_t type)
 
 
     initial_alloc_bytes+= align_bytes;
+#ifdef SURVIVAL_PROF
+    if (init_finish) {
+        survival_alloc_objs++;
+        survival_alloc_bytes += align_bytes;
+    }
+#endif
     // if(init_finish)
     //     printf("this time use %d bytes, currently allocated total %d bytes in cache space\n", align_bytes, initial_alloc_bytes);
 
@@ -892,6 +1001,10 @@ void garbage_collection(Context *ctx)
     // printf("=================minor GC triggered==================\n");
     minor_gc_count++;
     in_minor_gc = 1;
+#ifdef SURVIVAL_PROF
+    survival_seen_objs = survival_alloc_objs;
+    survival_seen_bytes = survival_alloc_bytes;
+#endif
     // printf("Minor GC count: %d, size of rememberset %d\n", minor_gc_count, remembered_set.count);
 
 #ifdef USE_GIY_MINOR
@@ -982,8 +1095,30 @@ void garbage_collection(Context *ctx)
     #endif
 
     in_minor_gc = 0;
-    
+
     pass_the_remember_set_count++;
+
+#ifdef CHENEY_POPULATE_AHEAD
+    // Test switch (same as GIY_POPULATE_AHEAD): keep old-space pages mapped at least
+    // CHENEY_POPULATE_AHEAD_MB ahead of the copy pointer, in 32 MB chunks, inside GC time.
+    {
+#ifndef CHENEY_POPULATE_AHEAD_MB
+#define CHENEY_POPULATE_AHEAD_MB 32
+#endif
+        static uintptr_t pop_frontier = 0;
+        const size_t ahead = (size_t) CHENEY_POPULATE_AHEAD_MB << 20, chunk = (size_t) 32 << 20;
+        if (pop_frontier == 0)
+            pop_frontier = dram_space.free & ~(uintptr_t) 4095;
+        while (pop_frontier < dram_space.free + ahead && pop_frontier < dram_space.end) {
+            size_t n = chunk;
+            if (pop_frontier + n > dram_space.end)
+                n = dram_space.end - pop_frontier;
+            if (madvise((void *) pop_frontier, n, 23 /* MADV_POPULATE_WRITE */) != 0)
+                perror("madvise(populate ahead)");
+            pop_frontier += n;
+        }
+    }
+#endif
 
     gc_pmu_stop_window();
 
@@ -1080,6 +1215,8 @@ static void print_gc_status(){
     
     printf("=== Overall Runtime (Wall Clock) ===\n");
     printf("Total execution:     %.3f sec (100.0%%)\n", total_elapsed_wall);
+    { struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+      printf("Page faults in run:  %ld (minor faults after the timer started)\n", ru.ru_minflt - run_start_minflt); }
     printf("  Business logic:    %.3f sec (%.1f%%)\n",
            business_wall,
            total_elapsed_wall > 0.0 ? (100.0 * business_wall / total_elapsed_wall) : 0.0);
@@ -1139,6 +1276,16 @@ static void print_gc_status(){
         printf("  Forward per GC:    N/A (no GC yet)\n");
     }
 
+#ifdef SURVIVAL_PROF
+    printf("\n=== Survival ===\n");
+    printf("Young allocs (before last GC): %lld objs, %lld bytes\n", survival_seen_objs, survival_seen_bytes);
+    printf("Copied by minor GC:            %lld objs, %lld bytes\n", survival_copied_objs, survival_copied_bytes);
+    if (survival_seen_objs > 0)
+        printf("Survival rate: objs %.4f%%, bytes %.4f%%\n",
+               100.0 * survival_copied_objs / survival_seen_objs,
+               100.0 * survival_copied_bytes / survival_seen_bytes);
+#endif
+
 #ifndef USE_GIY_MINOR
     printf("\n=== GC Local Workspace ===\n");
     printf("Young before aux:    %.2f KB\n",
@@ -1177,19 +1324,22 @@ static void print_gc_status(){
 #endif
     } else {
         printf("PMU-sampled GC:      %d / %d\n", gc_pmu_sampled_gc_count, minor_gc_count);
-        if (gc_pmu_fd_cache_misses >= 0) {
-            printf("cache-misses:        %lld\n", total_gc_cache_misses);
-            if (minor_gc_count > 0)
-                printf("  Avg per GC:        %.1f\n", (double) total_gc_cache_misses / minor_gc_count);
-        }
+        /* Always-on counters. whole = read now; gc = accumulated GC-window deltas;
+         * mutator = whole - gc (same PMU-on condition, per-GC read overhead cancels).
+         * L2 events: misses=L2_LINES_IN.ALL  references=L2_RQSTS.RFO_MISS
+         *            instructions=L2_RQSTS.DEMAND_DATA_RD_MISS */
+        long long whole_li  = gc_pmu_counter_read(gc_pmu_fd_cache_misses);
+        long long whole_rfo = gc_pmu_counter_read(gc_pmu_fd_cache_references);
+        long long whole_rd  = gc_pmu_counter_read(gc_pmu_fd_instructions);
+        if (gc_pmu_fd_cache_misses >= 0)
+            printf("L2_LINES_IN.ALL      whole=%lld  gc=%lld  mutator=%lld\n",
+                   whole_li, total_gc_cache_misses, whole_li - total_gc_cache_misses);
         if (gc_pmu_fd_cache_references >= 0)
-            printf("cache-references:    %lld\n", total_gc_cache_references);
-        if (gc_pmu_fd_cache_misses >= 0 && gc_pmu_fd_cache_references >= 0 && total_gc_cache_references > 0)
-            printf("cache-miss rate:     %.2f%%\n", 100.0 * total_gc_cache_misses / total_gc_cache_references);
+            printf("L2_RFO_MISS(write)   whole=%lld  gc=%lld  mutator=%lld\n",
+                   whole_rfo, total_gc_cache_references, whole_rfo - total_gc_cache_references);
         if (gc_pmu_fd_instructions >= 0)
-            printf("instructions:        %lld\n", total_gc_instructions);
-        if (gc_pmu_fd_cache_misses >= 0 && gc_pmu_fd_instructions >= 0 && total_gc_instructions > 0)
-            printf("cache MPKI:          %.3f\n", 1000.0 * total_gc_cache_misses / total_gc_instructions);
+            printf("L2_DEMAND_RD_MISS    whole=%lld  gc=%lld  mutator=%lld\n",
+                   whole_rd, total_gc_instructions, whole_rd - total_gc_instructions);
     }
     
     printf("\n========================================\n");
@@ -1211,6 +1361,7 @@ extern "C" void space_free_dram_manager_init(){
     printf("init_info: after init object alloc, cache_space.work_begin moved to %p\n",
            (void*)cache_space.work_begin);    
     gc_pmu_init_once();
+    { struct rusage ru; getrusage(RUSAGE_SELF, &ru); run_start_minflt = ru.ru_minflt; }
     // Start profiling timer after initialization
     clock_gettime(CLOCK_MONOTONIC, &program_start_wall_time);
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &program_start_cpu_time);

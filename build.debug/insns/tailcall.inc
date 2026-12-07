@@ -17,9 +17,9 @@ case TV_FIXNUM:
 default:
 Ltailcall1:
 TLtailcall_special:
+TLtailcall_flonum:
 TLtailcall_array:
 TLtailcall_boolean_object:
-TLtailcall_flonum:
 TLtailcall_number_object:
 TLtailcall_regexp:
 TLtailcall_fixnum:
@@ -27,13 +27,13 @@ TLtailcall_simple_object:
 TLtailcall_string_object:
 TLtailcall_string:
 TLtailcall_iterator:
-{ // normal_iterator vmgen.newsynth.DecisionDiagram$Leaf@54
+{ // normal_number_object vmgen.newsynth.DecisionDiagram$Leaf@54
 
   LOG_EXIT("TAILCALL: not a function\n");
 }
 break;
 case TV_GENERIC:
-Ltailcall2:switch((unsigned int) get_htag(fn).v){ // vmgen.newsynth.DecisionDiagram$HTNode@41d(3)
+Ltailcall2:switch((unsigned int) get_htag(fn).v){ // vmgen.newsynth.DecisionDiagram$HTNode@173c(3)
 case HTAGV_SIMPLE_OBJECT:
 case 5:
 case 4:
@@ -50,23 +50,10 @@ case HTAGV_BOXED_BOOLEAN:
 default:
 goto Ltailcall1;
 break;
-case HTAGV_FUNCTION:
-Ltailcall3:
-TLtailcall_function:
-{ // normal_function vmgen.newsynth.DecisionDiagram$Leaf@1c49
-
-  set_fp(context, fp);
-  set_pc(context, pc);
-  try_gc(context);
-  tailcall_function(context, fn, nargs, sendp);
-  update_context();
-  NEXT_INSN_NOINCPC();
-}
-break;
 case HTAGV_BUILTIN:
-Ltailcall4:
+Ltailcall3:
 TLtailcall_builtin:
-{ // normal_builtin vmgen.newsynth.DecisionDiagram$Leaf@1ec3
+{ // normal_builtin vmgen.newsynth.DecisionDiagram$Leaf@192f
 
   set_fp(context, fp);
   set_pc(context, pc);
@@ -76,7 +63,20 @@ TLtailcall_builtin:
   NEXT_INSN_INCPC();
 }
 break;
-}// vmgen.newsynth.DecisionDiagram$HTNode@41d
+case HTAGV_FUNCTION:
+Ltailcall4:
+TLtailcall_function:
+{ // normal_function vmgen.newsynth.DecisionDiagram$Leaf@1f5d
+
+  set_fp(context, fp);
+  set_pc(context, pc);
+  try_gc(context);
+  tailcall_function(context, fn, nargs, sendp);
+  update_context();
+  NEXT_INSN_NOINCPC();
+}
+break;
+}// vmgen.newsynth.DecisionDiagram$HTNode@173c
 break;
 } // vmgen.newsynth.DecisionDiagram$PTNode@550
 #undef fn

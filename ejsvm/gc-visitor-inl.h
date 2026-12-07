@@ -694,15 +694,37 @@ ACCEPTOR STATIC void weak_clear_property_map_recursive(PropertyMap *pm)
       printf("preserve PropertyMap %s from %s\n", buf1, buf2);
     }
 #endif /* VERBOSE_HC */
+#ifdef HC_TRANSIENT_PROF
+    { static int verbose = -1;
+      if (verbose < 0) { const char *e = getenv("HC_TRANSIENT_VERBOSE"); verbose = e ? atoi(e) : 0; }
+      if (verbose >= 2)
+        printf("KEEP pm=%p props=%d trans=%d enter=%u leave=%u marked=%d transient=%d from=%p\n",
+               (void *) next, (int) next->n_props, (int) next->n_transitions, next->n_enter,
+               next->n_leave, (int) Tracer::is_marked_cell(next), (int) next->transient, (void *) pm); }
+#endif
 #ifdef HC_SKIP_INTERNAL
     if (next->n_transitions == 1 &&
-	((next->n_enter - next->n_leave) << 3) < next->n_enter)
+	((next->n_enter - next->n_leave) << 3) < next->n_enter) {
+#ifdef HC_TRANSIENT_PROF
+      { extern long hc_transient_sets, hc_transient_sets_new;
+        hc_transient_sets++; if (!next->transient) hc_transient_sets_new++;
+        if (!next->transient && getenv("HC_TRANSIENT_VERBOSE"))
+          printf("TSET pm=%p props=%d enter=%u leave=%u marked=%d\n", (void *) next,
+                 (int) next->n_props, next->n_enter, next->n_leave, (int) Tracer::is_marked_cell(next)); }
+#endif
       next->transient = 1;
+    }
 #endif /* HC_SKIP_INTERNAL */
     hash_transition_cell_pm(p) = next;
     /* Resurrect if it is branching node or terminal node */
     PROCESS_EDGE(hash_transition_cell_pm(p));
     Tracer::process_mark_stack();
+#if defined(HC_SKIP_INTERNAL) && defined(HC_TRANSIENT_FIX)
+    /* next may be the young copy of a map that was already moved. Put the flag
+     * on the copy that the program will use after this GC. */
+    if (next->transient)
+      hash_transition_cell_pm(p)->transient = 1;
+#endif
     next->prev = pm;
     weak_clear_property_map_recursive<Tracer>(next);
   }
@@ -712,6 +734,10 @@ ACCEPTOR STATIC void weak_clear_property_map_recursive(PropertyMap *pm)
 ACCEPTOR STATIC void weak_clear_property_maps()
 {
   PropertyMapList **pp;
+#ifdef HC_TRANSIENT_PROF
+  if (getenv("HC_TRANSIENT_VERBOSE") && atoi(getenv("HC_TRANSIENT_VERBOSE")) >= 2)
+    printf("WEAKGC\n");
+#endif
   for (pp = &the_context->property_map_roots; *pp != NULL; ) {
     PropertyMap *pm = (*pp)->pm;
     while(!Tracer::is_marked_cell(pm) && pm->n_transitions == 1)

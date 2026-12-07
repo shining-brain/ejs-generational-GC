@@ -7,16 +7,16 @@ TLseta_function:
 TLseta_iterator:
 TLseta_regexp:
 TLseta_special:
-TLseta_number_object:
 TLseta_array:
-TLseta_builtin:
+TLseta_number_object:
 TLseta_flonum:
+TLseta_builtin:
 TLseta_string_object:
 TLseta_fixnum:
 TLseta_simple_object:
 TLseta_any:
 TLseta_string:
-{ // normal_flonum vmgen.newsynth.DecisionDiagram$Leaf@54
+{ // normal_builtin vmgen.newsynth.DecisionDiagram$Leaf@54
 
   set_a(context, src);
 }

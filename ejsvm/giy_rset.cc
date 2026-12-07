@@ -276,6 +276,20 @@ void write_barrier(JSValue* ptr, JSValue value){
         return;
     }
 
+#if defined(GIY_GC_FASTPATH) && GIY_RSET_READ_SLOT_AT_GC
+    // In read-slot mode a store of a non-young value needs no remembered set
+    // work, so test the value first: this is the most common case.
+    if (is_fixnum(value) || is_special(value)) {
+        return;
+    }
+    {
+        uintptr_t value_addr = clear_ptag(value);
+        if (value_addr < cache_space.work_begin || value_addr >= cache_space.end) {
+            return;
+        }
+    }
+#endif
+
     uintptr_t obj_ptr = (uintptr_t)ptr;
     if (obj_ptr >= cache_space.work_begin && obj_ptr < cache_space.end) {
         return;

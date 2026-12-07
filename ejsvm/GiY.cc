@@ -128,6 +128,45 @@ static const size_t GIY_NT_COPY_MIN_BYTES = 256;
 #define GIY_LOCAL_PADDING_BYTES 0
 #endif
 
+#ifdef GIYSBF_STAGING
+#undef USE_GIYSB
+#define USE_GIYSB 1
+#undef GIY_WORKLIST_FIFO
+#define GIY_WORKLIST_FIFO 1
+#undef GIYSB_TINY_BATCH
+#define GIYSB_TINY_BATCH 1
+#undef GIYSB_TINY_DIRECT_STAGING
+#define GIYSB_TINY_DIRECT_STAGING 1
+#undef GIY_FORCE_NT_COPY
+#define GIY_FORCE_NT_COPY 1
+#endif
+
+#ifdef GIYSBF_NO_STAGING
+#undef USE_GIYSB
+#define USE_GIYSB 1
+#undef GIY_WORKLIST_FIFO
+#define GIY_WORKLIST_FIFO 1
+#undef GIYSB_TINY_BATCH
+#define GIYSB_TINY_BATCH 0
+#undef GIY_FORCE_NT_COPY
+#define GIY_FORCE_NT_COPY 1
+#endif
+
+#ifdef GIYSBF_FIFO_DIRECT_NT
+#undef USE_GIYSB
+#define USE_GIYSB 1
+#undef GIY_WORKLIST_FIFO
+#define GIY_WORKLIST_FIFO 1
+#undef GIYSB_TINY_BATCH
+#define GIYSB_TINY_BATCH 1
+#undef GIYSB_TINY_DIRECT_STAGING
+#define GIYSB_TINY_DIRECT_STAGING 0
+#undef GIYSB_TINY_DIRECT_NT
+#define GIYSB_TINY_DIRECT_NT 1
+#undef GIY_FORCE_NT_COPY
+#define GIY_FORCE_NT_COPY 1
+#endif
+
 #ifndef GIY_AS_DRY_PROFILE
 #define GIY_AS_DRY_PROFILE 0
 #endif
@@ -159,6 +198,41 @@ static const size_t GIY_NT_COPY_MIN_BYTES = 256;
 #define GIYSB_TINY_TABLE_SIZE_BITS 7
 #define GIYSB_TINY_TABLE_SIZE_MASK \
   ((1U << GIYSB_TINY_TABLE_SIZE_BITS) - 1U)
+
+// Worklist traversal order. LIFO (default) = DFS, the historical GiY order.
+// FIFO = BFS; needed so that pop order == reserve order == small_old address
+// order, which lets tiny objects be copied straight into the staging buffer
+// at pop time (contiguous) without the deferred tiny table.
+#ifndef GIY_WORKLIST_FIFO
+#define GIY_WORKLIST_FIFO 0
+#endif
+
+#if GIY_WORKLIST_FIFO
+#define GIY_WORKLIST_MODE_STR "FIFO"
+#else
+#define GIY_WORKLIST_MODE_STR "LIFO"
+#endif
+
+// Direct tiny staging: copy each tiny object into the staging buffer at pop
+// time (after its fields are patched in cache) and NT-flush the buffer when
+// full, instead of recording (offset,size) into the tiny table and replaying
+// at GC end. Requires FIFO, because under LIFO the buffer fill order would not
+// match small_old address order and the contiguous flush would be wrong.
+#ifndef GIYSB_TINY_DIRECT_STAGING
+#define GIYSB_TINY_DIRECT_STAGING 0
+#endif
+
+#if GIYSB_TINY_DIRECT_STAGING && !GIY_WORKLIST_FIFO
+#error "GIYSB_TINY_DIRECT_STAGING requires GIY_WORKLIST_FIFO=1 (LIFO scrambles dst order)"
+#endif
+
+#ifndef GIYSB_TINY_DIRECT_NT
+#define GIYSB_TINY_DIRECT_NT 0
+#endif
+
+#if GIYSB_TINY_DIRECT_NT && !GIY_WORKLIST_FIFO
+#error "GIYSB_TINY_DIRECT_NT requires GIY_WORKLIST_FIFO=1"
+#endif
 
 #ifndef GIYSB_SMALL_OLD_RATIO
 #define GIYSB_SMALL_OLD_RATIO 50
@@ -453,6 +527,19 @@ static size_t g_giysb_tiny_table_count = 0;
 static size_t g_giysb_staging_used = 0;
 static uintptr_t g_giysb_staging_dst = 0;
 static uintptr_t g_giysb_staging_expected = 0;
+#ifdef GIYSB_STAGING_TRICKLE
+// Test switch: bytes at the front of the staging buffer that are already NT-written.
+// Objects still go into staging first; finished cache lines that are at least
+// GIYSB_STAGING_TRICKLE_LAG bytes behind the write position are NT-written early,
+// so the NT stores are spread over the GC instead of bunched in one flush.
+static size_t g_giysb_staging_flushed = 0;
+#ifndef GIYSB_STAGING_TRICKLE_LAG
+#define GIYSB_STAGING_TRICKLE_LAG 512
+#endif
+#ifndef GIYSB_STAGING_TRICKLE_MIN
+#define GIYSB_STAGING_TRICKLE_MIN 256
+#endif
+#endif
 static uintptr_t g_giysb_tiny_batch_begin = 0;
 #endif
 
@@ -502,6 +589,12 @@ static void giysb_ensure_old_space() {
   }
 
   g_giysb_old.small_begin = dram_space.begin;
+#ifdef OLD_PREFAULT
+  // Experiment: start the small old space at a 64-byte boundary + EJS_OLD_OFFSET.
+  if (getenv("EJS_OLD_OFFSET"))
+    g_giysb_old.small_begin =
+      ((dram_space.begin + 63) & ~(uintptr_t) 63) + (uintptr_t) atol(getenv("EJS_OLD_OFFSET"));
+#endif
   g_giysb_old.small_free = g_giysb_old.small_begin;
   g_giysb_old.small_end = g_giysb_old.small_begin + small_bytes;
   g_giysb_old.large_begin = g_giysb_old.small_end;
@@ -525,6 +618,38 @@ static inline void giysb_refresh_dram_available() {
     (size_t) (g_giysb_old.large_end - g_giysb_old.large_free);
   dram_space.free = g_giysb_old.large_free;
 }
+
+#ifdef GIY_POPULATE_AHEAD
+// Test switch: keep old-space pages mapped (kernel-zeroed) well ahead of the write
+// position, in big chunks, inside GC time. The kernel zeroing goes through the cache;
+// doing it >= GIY_POPULATE_AHEAD_MB (> L3) ahead means those lines have left the cache
+// before GiY NT-writes them, instead of NT-writing lines that were just zeroed.
+#ifndef GIY_POPULATE_AHEAD_MB
+#define GIY_POPULATE_AHEAD_MB 32
+#endif
+#ifndef GIY_POPULATE_CHUNK_MB
+#define GIY_POPULATE_CHUNK_MB 32
+#endif
+static uintptr_t g_giy_pop_small = 0, g_giy_pop_large = 0;
+static void giy_populate_region(uintptr_t free, uintptr_t *frontier, uintptr_t end) {
+  const size_t ahead = (size_t) GIY_POPULATE_AHEAD_MB << 20;
+  const size_t chunk = (size_t) GIY_POPULATE_CHUNK_MB << 20;
+  if (*frontier == 0)
+    *frontier = free & ~(uintptr_t) 4095;
+  while (*frontier < free + ahead && *frontier < end) {
+    size_t n = chunk;
+    if (*frontier + n > end)
+      n = end - *frontier;
+    if (madvise((void *) *frontier, n, 23 /* MADV_POPULATE_WRITE */) != 0)
+      perror("madvise(populate ahead)");
+    *frontier += n;
+  }
+}
+static void giy_populate_ahead() {
+  giy_populate_region(g_giysb_old.small_free, &g_giy_pop_small, g_giysb_old.small_end);
+  giy_populate_region(g_giysb_old.large_free, &g_giy_pop_large, g_giysb_old.large_end);
+}
+#endif
 
 static inline void giysb_tiny_table_reset() {
   g_giysb_tiny_table_count = 0;
@@ -568,29 +693,48 @@ static bool giysb_tiny_table_append(uintptr_t payload_ptr,
 static object_header *giysb_reserve_old_object(uintptr_t payload_ptr,
                                                size_t align_bytes,
                                                bool *deferred_tiny) {
+#ifndef GIY_GC_FASTPATH
   giysb_ensure_old_space();
+#else
+  if (__builtin_expect(!g_giysb_old.initialized, 0))
+    giysb_ensure_old_space();
+#endif
   *deferred_tiny = false;
 
 #if GIYSB_TINY_BATCH
+  // GIYSB_PLACE_MAX (test switch): which objects go in the small region. Default = tiny limit.
+#ifdef GIYSB_PLACE_MAX
+  if (align_bytes <= (size_t) GIYSB_PLACE_MAX) {
+#else
   if (align_bytes <= (size_t) GIYSB_TINY_OBJECT_MAX_BYTES) {
+#endif
     if (g_giysb_old.small_free + align_bytes > g_giysb_old.small_end) {
       printf("GiYSB tiny old space full (%zu bytes)\n", align_bytes);
       exit(1);
     }
+    object_header *dest_hdr = (object_header *) g_giysb_old.small_free;
+#if GIYSB_TINY_DIRECT_STAGING || GIYSB_TINY_DIRECT_NT
+    // FIFO: just reserve the small_old slot. Under FIFO, pop order == reserve
+    // order, so we don't need the tiny table to reorder them back into
+    // contiguous old-gen chunks.
+    (void) payload_ptr;
+#else
     if (g_giysb_tiny_table == NULL ||
         g_giysb_tiny_table_count >= g_giysb_tiny_table_capacity) {
       printf("GiYSB tiny table full (count=%zu capacity=%zu)\n",
              g_giysb_tiny_table_count, g_giysb_tiny_table_capacity);
       exit(1);
     }
-    object_header *dest_hdr = (object_header *) g_giysb_old.small_free;
     if (!giysb_tiny_table_append(payload_ptr, align_bytes, dest_hdr)) {
       printf("GiYSB tiny table append failed\n");
       exit(1);
     }
-    g_giysb_old.small_free += align_bytes;
-    giysb_refresh_dram_available();
     *deferred_tiny = true;
+#endif
+    g_giysb_old.small_free += align_bytes;
+#ifndef GIY_GC_FASTPATH
+    giysb_refresh_dram_available();
+#endif
 #if GIYSB_PROFILE
     g_giysb_profile.tiny_reserved_objects++;
     g_giysb_profile.tiny_reserved_bytes += align_bytes;
@@ -1103,8 +1247,16 @@ static void giy_bind_stack_to_cache_impl() {
   size_t giyol_batch_bytes = 0;
 #endif
 #if USE_GIYSB && GIYSB_TINY_BATCH
+#if GIYSB_TINY_DIRECT_NT
+  size_t giysb_staging_bytes = 0;
+#else
   size_t giysb_staging_bytes = ALIGN((size_t) GIYSB_STAGING_BYTES);
+#endif
+#if GIYSB_TINY_DIRECT_STAGING || GIYSB_TINY_DIRECT_NT
+  size_t giysb_tiny_table_bytes = 0;  // no tiny table in FIFO modes
+#else
   size_t giysb_tiny_table_bytes = ALIGN((size_t) GIYSB_TINY_TABLE_BYTES);
+#endif
 #else
   size_t giysb_staging_bytes = 0;
   size_t giysb_tiny_table_bytes = 0;
@@ -1128,16 +1280,18 @@ static void giy_bind_stack_to_cache_impl() {
   }
 #endif
 #if USE_GIYSB && GIYSB_TINY_BATCH
-  if (giysb_staging_bytes < (size_t) GIYSB_TINY_OBJECT_MAX_BYTES) {
+  if (giysb_staging_bytes > 0 && giysb_staging_bytes < (size_t) GIYSB_TINY_OBJECT_MAX_BYTES) {
     printf("GiYSB staging workspace too small (%zu < tiny object max %zu)\n",
            giysb_staging_bytes, (size_t) GIYSB_TINY_OBJECT_MAX_BYTES);
     exit(1);
   }
+#if !GIYSB_TINY_DIRECT_STAGING && !GIYSB_TINY_DIRECT_NT
   if (giysb_tiny_table_bytes < sizeof(uint32_t)) {
     printf("GiYSB tiny table workspace too small (%zu)\n",
            giysb_tiny_table_bytes);
     exit(1);
   }
+#endif
 #endif
 
   size_t reserve_total = stack_bytes + edge_bytes + ft_slot_bytes +
@@ -1228,20 +1382,31 @@ static void giy_bind_stack_to_cache_impl() {
 
 #if USE_GIYSB && GIYSB_TINY_BATCH
   g_giysb_staging_buffer = (unsigned char *) giysb_staging_begin;
-  g_giysb_tiny_table = (uint32_t *) giysb_tiny_table_begin;
   g_giysb_staging_capacity = giysb_staging_bytes;
+#if GIYSB_TINY_DIRECT_STAGING
+  g_giysb_tiny_table = NULL;
+  g_giysb_tiny_table_capacity = 0;
+#else
+  g_giysb_tiny_table = (uint32_t *) giysb_tiny_table_begin;
   g_giysb_tiny_table_capacity = giysb_tiny_table_bytes / sizeof(uint32_t);
+#endif
   g_giysb_tiny_table_count = 0;
   g_giysb_staging_used = 0;
+#ifdef GIYSB_STAGING_TRICKLE
+  g_giysb_staging_flushed = 0;
+#endif
   g_giysb_staging_dst = 0;
   g_giysb_staging_expected = 0;
   g_giysb_tiny_batch_begin = 0;
-  printf("init_info: GiYSB staging-only bytes=%zuKB tiny_table=%zuKB tiny_capacity=%zu tiny_max=%zu old_small_ratio=%d%% worklist=LIFO\n",
+  printf("init_info: GiYSB staging bytes=%zuKB tiny_table=%zuKB tiny_capacity=%zu tiny_max=%zu old_small_ratio=%d%% worklist=%s tiny_policy=%s\n",
          giysb_staging_bytes / 1024,
          giysb_tiny_table_bytes / 1024,
          g_giysb_tiny_table_capacity,
          (size_t) GIYSB_TINY_OBJECT_MAX_BYTES,
-         GIYSB_SMALL_OLD_RATIO);
+         GIYSB_SMALL_OLD_RATIO,
+         GIY_WORKLIST_MODE_STR,
+         GIYSB_TINY_DIRECT_STAGING ? "direct-staging" :
+         (GIYSB_TINY_DIRECT_NT ? "direct-nt" : "table-deferred"));
 #elif USE_GIYSB
   g_giysb_staging_buffer = NULL;
   g_giysb_tiny_table = NULL;
@@ -1249,12 +1414,16 @@ static void giy_bind_stack_to_cache_impl() {
   g_giysb_tiny_table_capacity = 0;
   g_giysb_tiny_table_count = 0;
   g_giysb_staging_used = 0;
+#ifdef GIYSB_STAGING_TRICKLE
+  g_giysb_staging_flushed = 0;
+#endif
   g_giysb_staging_dst = 0;
   g_giysb_staging_expected = 0;
   g_giysb_tiny_batch_begin = 0;
-  printf("init_info: GiYSB place-only tiny_batch=0 small_max=%zu old_small_ratio=%d%% worklist=LIFO\n",
+  printf("init_info: GiYSB place-only tiny_batch=0 small_max=%zu old_small_ratio=%d%% worklist=%s\n",
          (size_t) GIYSB_SMALL_OBJECT_MAX_BYTES,
-         GIYSB_SMALL_OLD_RATIO);
+         GIYSB_SMALL_OLD_RATIO,
+         GIY_WORKLIST_MODE_STR);
 #endif
 
   giy_profile.aux_stack_bytes = stack_bytes;
@@ -1301,10 +1470,18 @@ static inline void giy_jsobject_layout_cache_begin_minor_gc() {
 
 static inline void gc_stack_push(uintptr_t payload_ptr) {
   if (g_gc_stack.count >= g_gc_stack.capacity) {
-    printf("GiY stack overflow in cache space (capacity=%zu)\n", g_gc_stack.capacity);
+    printf("GiY worklist overflow in cache space (capacity=%zu)\n", g_gc_stack.capacity);
     exit(1);
   }
+#if GIY_WORKLIST_FIFO
+  g_gc_stack.items[g_gc_stack.tail] = payload_ptr;
+  g_gc_stack.tail++;
+  if (g_gc_stack.tail == g_gc_stack.capacity)
+    g_gc_stack.tail = 0;
+  g_gc_stack.count++;
+#else
   g_gc_stack.items[g_gc_stack.count++] = payload_ptr;
+#endif
   if (GIY_PROFILE_DETAIL) {
     giy_profile.stack_pushes++;
     giy_profile_note_stack_depth();
@@ -1316,7 +1493,16 @@ static inline bool gc_stack_empty() {
 }
 
 static inline uintptr_t gc_stack_pop() {
+#if GIY_WORKLIST_FIFO
+  uintptr_t v = g_gc_stack.items[g_gc_stack.head];
+  g_gc_stack.head++;
+  if (g_gc_stack.head == g_gc_stack.capacity)
+    g_gc_stack.head = 0;
+  g_gc_stack.count--;
+  return v;
+#else
   return g_gc_stack.items[--g_gc_stack.count];
+#endif
 }
 
 static inline void edge_log_reset() {
@@ -1711,9 +1897,16 @@ static void giy_advance_function_table_alloc_sites(Context *ctx) {
 static void giy_advance_function_table_alloc_sites(Context *) {}
 #endif
 
+// Statistics counters in the object scan path; GIY_GC_FASTPATH leaves them out.
+#ifdef GIY_GC_FASTPATH
+#define GIY_SCAN_COUNT(stmt) do { } while (0)
+#else
+#define GIY_SCAN_COUNT(stmt) stmt
+#endif
+
 template<typename Tracer>
 static void giy_scan_jsobject_conservative_body(JSObject *p, size_t slots) {
-  giy_profile.jsobject_conservative_slots += slots;
+  GIY_SCAN_COUNT(giy_profile.jsobject_conservative_slots += slots);
   for (size_t i = 0; i < slots; i++)
     Tracer::process_edge(p->eprop[i]);
 }
@@ -1742,18 +1935,18 @@ static void giy_scan_jsobject_conservative(JSObject *p) {
   }
 #endif
 
-  giy_profile.jsobject_scans++;
-  giy_profile.jsobject_conservative_scans++;
-  giy_profile.jsobject_shape_edges++;
+  GIY_SCAN_COUNT(giy_profile.jsobject_scans++);
+  GIY_SCAN_COUNT(giy_profile.jsobject_conservative_scans++);
+  GIY_SCAN_COUNT(giy_profile.jsobject_shape_edges++);
   giy_process_edge<Tracer>(p->shape);
   giy_scan_jsobject_conservative_body<Tracer>(p, giy_jsobject_eprop_slots(p));
 }
 
 template<typename Tracer>
 static void giy_scan_jsarray_skip_size(JSObject *p) {
-  giy_profile.jsobject_scans++;
-  giy_profile.jsobject_type_aware_scans++;
-  giy_profile.jsobject_shape_edges++;
+  GIY_SCAN_COUNT(giy_profile.jsobject_scans++);
+  GIY_SCAN_COUNT(giy_profile.jsobject_type_aware_scans++);
+  GIY_SCAN_COUNT(giy_profile.jsobject_shape_edges++);
   giy_process_edge<Tracer>(p->shape);
 
   size_t slots = giy_jsobject_eprop_slots(p);
@@ -1763,9 +1956,9 @@ static void giy_scan_jsarray_skip_size(JSObject *p) {
     visited_slots++;
   }
 
-  giy_profile.jsobject_type_aware_slots += visited_slots;
+  GIY_SCAN_COUNT(giy_profile.jsobject_type_aware_slots += visited_slots);
   if (slots > visited_slots)
-    giy_profile.jsobject_skipped_slots += slots - visited_slots;
+    GIY_SCAN_COUNT(giy_profile.jsobject_skipped_slots += slots - visited_slots);
 }
 
 #if GIY_JSOBJECT_TYPE_AWARE_SCAN
@@ -1817,8 +2010,8 @@ static size_t giy_scan_jsobject_static_special_slots(cell_type_t type,
       size_t len = a_length < a_size ? a_length : a_size;
       Tracer::process_edge_ex_JSValue_array(p->eprop[array_body_index], len);
       Tracer::process_edge(p->eprop[array_length_index]);
-      giy_profile.jsobject_extension_arrays++;
-      giy_profile.jsobject_extension_slots += len;
+      GIY_SCAN_COUNT(giy_profile.jsobject_extension_arrays++);
+      GIY_SCAN_COUNT(giy_profile.jsobject_extension_slots += len);
       return 2;
     }
     return 0;
@@ -1842,28 +2035,28 @@ static size_t giy_scan_jsobject_static_special_slots(cell_type_t type,
 
 template<typename Tracer>
 static void giy_scan_jsobject_type_aware(cell_type_t type, JSObject *p) {
-  giy_profile.jsobject_scans++;
+  GIY_SCAN_COUNT(giy_profile.jsobject_scans++);
 
   size_t slots = giy_jsobject_eprop_slots(p);
   size_t special_props = giy_jsobject_static_special_props(type);
 
-  giy_profile.jsobject_shape_edges++;
+  GIY_SCAN_COUNT(giy_profile.jsobject_shape_edges++);
   giy_process_edge<Tracer>(p->shape);
 
   if (special_props == 0) {
-    giy_profile.jsobject_conservative_scans++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_conservative_scans++);
     giy_scan_jsobject_conservative_body<Tracer>(p, slots);
     return;
   }
 
   if (special_props > slots) {
-    giy_profile.jsobject_precise_fallbacks++;
-    giy_profile.jsobject_conservative_scans++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_precise_fallbacks++);
+    GIY_SCAN_COUNT(giy_profile.jsobject_conservative_scans++);
     giy_scan_jsobject_conservative_body<Tracer>(p, slots);
     return;
   }
 
-  giy_profile.jsobject_type_aware_scans++;
+  GIY_SCAN_COUNT(giy_profile.jsobject_type_aware_scans++);
   size_t visited_slots =
     giy_scan_jsobject_static_special_slots<Tracer>(type, p);
   for (size_t i = special_props; i < slots; i++) {
@@ -1871,9 +2064,9 @@ static void giy_scan_jsobject_type_aware(cell_type_t type, JSObject *p) {
     visited_slots++;
   }
 
-  giy_profile.jsobject_type_aware_slots += visited_slots;
+  GIY_SCAN_COUNT(giy_profile.jsobject_type_aware_slots += visited_slots);
   if (slots > visited_slots)
-    giy_profile.jsobject_skipped_slots += slots - visited_slots;
+    GIY_SCAN_COUNT(giy_profile.jsobject_skipped_slots += slots - visited_slots);
 }
 #endif
 
@@ -1973,31 +2166,31 @@ static bool giy_jsobject_layout_lookup(Shape *os,
           entry->n_special_props <= entry->actual_embedded &&
           (entry->extension_slots == 0 ||
            entry->actual_embedded < slots)) {
-        giy_profile.jsobject_layout_cache_hits++;
+        GIY_SCAN_COUNT(giy_profile.jsobject_layout_cache_hits++);
         *n_special_props = entry->n_special_props;
         *actual_embedded = entry->actual_embedded;
         *extension_slots = entry->extension_slots;
         return true;
       }
-      giy_profile.jsobject_layout_cache_invalid++;
+      GIY_SCAN_COUNT(giy_profile.jsobject_layout_cache_invalid++);
       return false;
     }
-    giy_profile.jsobject_layout_cache_misses++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_layout_cache_misses++);
   }
 
   if (!giy_scan_valid_shape(os)) {
-    giy_profile.jsobject_layout_cache_invalid++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_layout_cache_invalid++);
     return false;
   }
 
   PropertyMap *pm = os->pm;
   if (pm != NULL && in_young_space((uintptr_t) pm))
-    giy_profile.jsobject_pm_layout_young++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_pm_layout_young++);
 
   size_t embedded = 0;
   size_t ext_slots = 0;
   if (!giy_jsobject_precise_layout(os, pm, slots, &embedded, &ext_slots)) {
-    giy_profile.jsobject_layout_cache_invalid++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_layout_cache_invalid++);
     return false;
   }
 
@@ -2037,8 +2230,8 @@ static size_t giy_scan_jsobject_special_slots(cell_type_t type,
       size_t len = a_length < a_size ? a_length : a_size;
       Tracer::process_edge_ex_JSValue_array(p->eprop[array_body_index], len);
       Tracer::process_edge(p->eprop[array_length_index]);
-      giy_profile.jsobject_extension_arrays++;
-      giy_profile.jsobject_extension_slots += len;
+      GIY_SCAN_COUNT(giy_profile.jsobject_extension_arrays++);
+      GIY_SCAN_COUNT(giy_profile.jsobject_extension_slots += len);
       return 2;
     }
     return 0;
@@ -2062,18 +2255,18 @@ static size_t giy_scan_jsobject_special_slots(cell_type_t type,
 
 template<typename Tracer>
 static void giy_scan_jsobject_precise(cell_type_t type, JSObject *p) {
-  giy_profile.jsobject_scans++;
+  GIY_SCAN_COUNT(giy_profile.jsobject_scans++);
 
   size_t slots = giy_jsobject_eprop_slots(p);
   Shape *layout_shape = p->shape;
   if (layout_shape != NULL && in_young_space((uintptr_t) layout_shape))
-    giy_profile.jsobject_shape_layout_young++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_shape_layout_young++);
 
-  giy_profile.jsobject_shape_edges++;
+  GIY_SCAN_COUNT(giy_profile.jsobject_shape_edges++);
   giy_process_edge<Tracer>(p->shape);
 
   if (slots < (size_t) GIY_JSOBJECT_PRECISE_MIN_SLOTS) {
-    giy_profile.jsobject_conservative_scans++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_conservative_scans++);
     giy_scan_jsobject_conservative_body<Tracer>(p, slots);
     return;
   }
@@ -2088,8 +2281,8 @@ static void giy_scan_jsobject_precise(cell_type_t type, JSObject *p) {
       layout_shape->n_embedded_slots == 0 ||
       layout_shape->n_embedded_slots > slots ||
       layout_shape->n_extension_slots != 0) {
-    giy_profile.jsobject_precise_fallbacks++;
-    giy_profile.jsobject_conservative_scans++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_precise_fallbacks++);
+    GIY_SCAN_COUNT(giy_profile.jsobject_conservative_scans++);
     giy_scan_jsobject_conservative_body<Tracer>(p, slots);
     return;
   }
@@ -2097,8 +2290,8 @@ static void giy_scan_jsobject_precise(cell_type_t type, JSObject *p) {
   actual_embedded = layout_shape->n_embedded_slots;
   extension_slots = 0;
   if (n_special_props > actual_embedded) {
-    giy_profile.jsobject_precise_fallbacks++;
-    giy_profile.jsobject_conservative_scans++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_precise_fallbacks++);
+    GIY_SCAN_COUNT(giy_profile.jsobject_conservative_scans++);
     giy_scan_jsobject_conservative_body<Tracer>(p, slots);
     return;
   }
@@ -2107,14 +2300,14 @@ static void giy_scan_jsobject_precise(cell_type_t type, JSObject *p) {
       !giy_jsobject_layout_lookup(layout_shape, slots,
                                    &n_special_props,
                                    &actual_embedded, &extension_slots)) {
-    giy_profile.jsobject_precise_fallbacks++;
-    giy_profile.jsobject_conservative_scans++;
+    GIY_SCAN_COUNT(giy_profile.jsobject_precise_fallbacks++);
+    GIY_SCAN_COUNT(giy_profile.jsobject_conservative_scans++);
     giy_scan_jsobject_conservative_body<Tracer>(p, slots);
     return;
   }
 #endif
 
-  giy_profile.jsobject_precise_scans++;
+  GIY_SCAN_COUNT(giy_profile.jsobject_precise_scans++);
 
   size_t visited_slots = giy_scan_jsobject_special_slots<Tracer>(type, p);
   for (size_t i = n_special_props; i < actual_embedded; i++) {
@@ -2125,14 +2318,14 @@ static void giy_scan_jsobject_precise(cell_type_t type, JSObject *p) {
   if (extension_slots != 0) {
     Tracer::process_edge_ex_JSValue_array(p->eprop[actual_embedded],
                                           extension_slots);
-    giy_profile.jsobject_extension_arrays++;
-    giy_profile.jsobject_extension_slots += extension_slots;
+    GIY_SCAN_COUNT(giy_profile.jsobject_extension_arrays++);
+    GIY_SCAN_COUNT(giy_profile.jsobject_extension_slots += extension_slots);
     visited_slots++;
   }
 
-  giy_profile.jsobject_precise_slots += visited_slots;
+  GIY_SCAN_COUNT(giy_profile.jsobject_precise_slots += visited_slots);
   if (slots > visited_slots)
-    giy_profile.jsobject_skipped_slots += slots - visited_slots;
+    GIY_SCAN_COUNT(giy_profile.jsobject_skipped_slots += slots - visited_slots);
 }
 #endif
 
@@ -2422,8 +2615,14 @@ public:
     }
   }
 
+#ifdef GIY_WEAK_AS_STRONG
+  // Test switch: treat weak edges like Cheney does (as strong edges).
+  static void process_weak_edge(JSValue &v) { process_edge(v); }
+  static void process_weak_edge(void *&p) { process_edge(p); }
+#else
   static void process_weak_edge(JSValue &v) { (void) v; }
   static void process_weak_edge(void *&p) { (void) p; }
+#endif
 
   static bool is_marked_cell(void *p) {
     if (p == NULL)
@@ -2534,8 +2733,14 @@ public:
     }
   }
 
+#ifdef GIY_WEAK_AS_STRONG
+  // Test switch: treat weak edges like Cheney does (as strong edges).
+  static void process_weak_edge(JSValue &v) { process_edge(v); }
+  static void process_weak_edge(void *&p) { process_edge(p); }
+#else
   static void process_weak_edge(JSValue &v) { (void) v; }
   static void process_weak_edge(void *&p) { (void) p; }
+#endif
 
   static bool is_marked_cell(void *p) {
     if (p == NULL)
@@ -2907,6 +3112,11 @@ static inline void giy_copy_live_object_impl(void *dst,
     giy_old_guard_protect_old_write(dst, nbytes);
     return;
   }
+#ifdef GIY_TEST_TEMPORAL_COPY
+  // Test switch: same object layout, but copy with normal stores instead of NT stores.
+  memcpy(dst, src, nbytes);
+  return;
+#endif
 #if defined(__x86_64__) || defined(__i386__)
   unsigned char *d = (unsigned char *) dst;
   const unsigned char *s = (const unsigned char *) src;
@@ -3044,6 +3254,9 @@ static inline void giy_nt_copy_live_object_forced(void *dst,
 #if USE_GIYSB
 static inline void giysb_staging_reset() {
   g_giysb_staging_used = 0;
+#ifdef GIYSB_STAGING_TRICKLE
+  g_giysb_staging_flushed = 0;
+#endif
   g_giysb_staging_dst = 0;
   g_giysb_staging_expected = 0;
 }
@@ -3052,10 +3265,18 @@ static void giysb_flush_staging(bool *used_nt_store, bool full_flush) {
   if (g_giysb_staging_used == 0)
     return;
 
+#ifdef GIYSB_STAGING_TRICKLE
+  if (g_giysb_staging_used > g_giysb_staging_flushed)
+    giy_nt_copy_live_object_forced((void *) (g_giysb_staging_dst + g_giysb_staging_flushed),
+                                   (const void *) (g_giysb_staging_buffer + g_giysb_staging_flushed),
+                                   g_giysb_staging_used - g_giysb_staging_flushed,
+                                   used_nt_store);
+#else
   giy_nt_copy_live_object_forced((void *) g_giysb_staging_dst,
                                  (const void *) g_giysb_staging_buffer,
                                  g_giysb_staging_used,
                                  used_nt_store);
+#endif
 #if GIYSB_PROFILE
   g_giysb_profile.staging_flushes++;
   if (full_flush)
@@ -3067,6 +3288,77 @@ static void giysb_flush_staging(bool *used_nt_store, bool full_flush) {
 #endif
   giysb_staging_reset();
 }
+
+#ifdef GIYSB_STAGING_TRICKLE
+// NT-write whole cache lines of staging that are far enough behind the write position.
+// Inline 64-byte steps (8 x 8-byte NT stores), no call.
+static inline __attribute__((always_inline)) void giysb_staging_trickle(bool *used_nt_store) {
+  size_t f = g_giysb_staging_flushed;
+  if (g_giysb_staging_used < f + GIYSB_STAGING_TRICKLE_LAG + 64)
+    return;
+  size_t limit = g_giysb_staging_used - GIYSB_STAGING_TRICKLE_LAG;
+  const long long *src = (const long long *) g_giysb_staging_buffer;
+  long long *dst = (long long *) g_giysb_staging_dst;
+  do {
+    size_t w = f / 8;
+    _mm_stream_si64(dst + w + 0, src[w + 0]);
+    _mm_stream_si64(dst + w + 1, src[w + 1]);
+    _mm_stream_si64(dst + w + 2, src[w + 2]);
+    _mm_stream_si64(dst + w + 3, src[w + 3]);
+    _mm_stream_si64(dst + w + 4, src[w + 4]);
+    _mm_stream_si64(dst + w + 5, src[w + 5]);
+    _mm_stream_si64(dst + w + 6, src[w + 6]);
+    _mm_stream_si64(dst + w + 7, src[w + 7]);
+    f += 64;
+  } while (f + 64 <= limit);
+  g_giysb_staging_flushed = f;
+  *used_nt_store = true;
+}
+#endif
+
+#if GIYSB_TINY_DIRECT_STAGING
+// Copy one already-patched tiny object straight into the staging buffer.
+// Under FIFO, consecutive tiny objects have contiguous small_old dsts, so the
+// buffer maps to a contiguous small_old region and is NT-flushed when it fills
+// (or when the next dst is unexpectedly non-contiguous, e.g. across drains).
+static inline void giysb_append_tiny_direct(object_header *dst_hdr,
+                                            const object_header *src_hdr,
+                                            size_t nbytes,
+                                            bool *used_nt_store) {
+  uintptr_t dst = (uintptr_t) dst_hdr;
+  if (g_giysb_staging_used != 0 &&
+      (g_giysb_staging_expected != dst ||
+       g_giysb_staging_used + nbytes > g_giysb_staging_capacity)) {
+    giysb_flush_staging(used_nt_store, true);
+  }
+  if (g_giysb_staging_used == 0) {
+    g_giysb_staging_dst = dst;
+    g_giysb_staging_expected = dst;
+  }
+#ifdef GIY_GC_FASTPATH
+  // nbytes is a multiple of 8 (ALIGN), so copy whole words without a call.
+  {
+    uint64_t *d = (uint64_t *) (g_giysb_staging_buffer + g_giysb_staging_used);
+    const uint64_t *w = (const uint64_t *) src_hdr;
+    size_t words = nbytes / sizeof(uint64_t);
+    for (size_t i = 0; i < words; i++)
+      d[i] = w[i];
+  }
+#else
+  memcpy(g_giysb_staging_buffer + g_giysb_staging_used,
+         (const void *) src_hdr, nbytes);
+#endif
+  g_giysb_staging_used += nbytes;
+  g_giysb_staging_expected += nbytes;
+#ifdef GIYSB_STAGING_TRICKLE
+  giysb_staging_trickle(used_nt_store);
+#endif
+#if GIYSB_PROFILE
+  g_giysb_profile.staged_objects++;
+  g_giysb_profile.staged_bytes += nbytes;
+#endif
+}
+#endif
 
 static bool giysb_decode_tiny_entry(uint32_t entry,
                                     object_header **src_hdr,
@@ -3746,6 +4038,101 @@ static void giyol_enqueue_copy(GiYOLCopyBatch *batch,
 #endif
 #endif
 
+#if defined(GIY_FUSED_SMALL) && USE_GIYSB && GIYSB_TINY_DIRECT_STAGING && \
+    (defined(__x86_64__) || defined(__i386__))
+// 1 = JSObject family (shape pointer + eprop JSValues, same as the conservative scan),
+// 2 = array body (all JSValues), 0 = not handled (normal path).
+static inline int giy_fused_small_kind(cell_type_t type) {
+  switch (type) {
+  case CELLT_SIMPLE_OBJECT:
+  case CELLT_ARRAY:
+  case CELLT_FUNCTION:
+  case CELLT_BUILTIN:
+  case CELLT_BOXED_NUMBER:
+  case CELLT_BOXED_STRING:
+  case CELLT_BOXED_BOOLEAN:
+#ifdef USE_REGEXP
+  case CELLT_REGEXP:
+#endif
+    return 1;
+  case CELLT_ARRAY_DATA:
+    return 2;
+#ifdef GIY_FUSED_SMALL_MORE
+  case CELLT_PROP:          // scanned like an array body: all slots are JSValues
+    return 2;
+  case CELLT_STRING:        // no pointers: plain copy
+  case CELLT_FLONUM:
+  case CELLT_BYTE_ARRAY:
+    return 3;
+#endif
+  default:
+    return 0;
+  }
+}
+
+static inline long long giy_fused_fix_jsvalue(long long w) {
+  JSValue v = (JSValue) w;
+  if (!is_fixnum(v) && !is_special(v)) {
+    uintptr_t ptr = (uintptr_t) clear_ptag(v);
+    if (in_young_space(ptr)) {
+      pass_the_remember_set_count++;
+      generational_forward_count++;
+      uintptr_t to = copy_for_minor(ptr);
+      if (to != ptr)
+        v = put_ptag(to, get_ptag(v));
+    }
+  }
+  return (long long) v;
+}
+
+template<bool NT>
+static inline void giy_fused_put(long long *d, long long w) {
+  if (NT)
+    _mm_stream_si64(d, w);
+  else
+    *d = w;
+}
+
+// Write the whole object (header + payload, total_words words) to d, patching
+// young references on the way. Each source word is read once.
+template<bool NT>
+static inline void giy_fused_emit(long long *d, const object_header *src_hdr,
+                                  cell_type_t type, size_t total_words) {
+  const long long *s = (const long long *) src_hdr;
+  const size_t hw = sizeof(object_header) / sizeof(long long);
+  size_t payload_words = (size_t) src_hdr->size / sizeof(long long);
+  size_t js_begin, js_end = hw + payload_words;
+  for (size_t w = 0; w < hw; w++)
+    giy_fused_put<NT>(d + w, s[w]);
+  int kind = giy_fused_small_kind(type);
+  if (kind == 3) {
+    for (size_t w = hw; w < total_words; w++)
+      giy_fused_put<NT>(d + w, s[w]);
+    return;
+  }
+  if (kind == 1) {
+    // shape pointer (raw), then raw words up to eprop, then eprop JSValues
+    uintptr_t sp = (uintptr_t) s[hw];
+    if (in_young_space(sp)) {
+      pass_the_remember_set_count++;
+      generational_forward_count++;
+      sp = copy_for_minor(sp);
+    }
+    giy_fused_put<NT>(d + hw, (long long) sp);
+    js_begin = hw + offsetof(JSObject, eprop) / sizeof(long long);
+    if (js_begin > js_end) js_begin = js_end;
+    for (size_t w = hw + 1; w < js_begin; w++)
+      giy_fused_put<NT>(d + w, s[w]);
+  } else {
+    js_begin = hw;
+  }
+  for (size_t w = js_begin; w < js_end; w++)
+    giy_fused_put<NT>(d + w, giy_fused_fix_jsvalue(s[w]));
+  for (size_t w = js_end; w < total_words; w++)
+    giy_fused_put<NT>(d + w, s[w]);
+}
+#endif
+
 static void giy_traverse_stack_and_copy() {
 		bool used_nt_store = false;
 #if defined(USE_GIYOL)
@@ -3769,6 +4156,87 @@ static void giy_traverse_stack_and_copy() {
       giy_profile_current_cell_type = (unsigned int) type;
       giy_profile_note_materialized(type, (size_t) align_bytes);
 
+      //这个部分是针对数组的优化，减少了扫描和复制的次数，直接在一次循环中完成扫描和复制操作。
+#if defined(GIY_FUSED_ARRAY_COPY) && USE_GIYSB && (defined(__x86_64__) || defined(__i386__))
+    // Test switch: for a large array body, scan and copy in ONE pass.
+    // Each slot is read once from young, its young target is reserved (forwarded),
+    // and the patched value is written straight to old space with an NT store.
+    // The normal path reads the object twice (scan + patch, then copy).
+    if (type == CELLT_ARRAY_DATA &&
+        (size_t) align_bytes > (size_t) GIYSB_TINY_OBJECT_MAX_BYTES) {
+      uintptr_t dst_payload = src_hdr->forwarding_pointer;
+      long long *d = (long long *) (((object_header *) dst_payload) - 1);
+      const long long *s = (const long long *) src_hdr;
+      size_t hdr_words = sizeof(object_header) / sizeof(long long);
+      for (size_t w = 0; w < hdr_words; w++)
+        _mm_stream_si64(d + w, s[w]);
+      JSValue *p = (JSValue *) src_payload;
+      long long *dp = d + hdr_words;
+      size_t slots = (size_t) src_hdr->size / sizeof(JSValue);
+      for (size_t i = 0; i < slots; i++) {
+        JSValue v = p[i];
+        if (!is_fixnum(v) && !is_special(v)) {
+          uintptr_t ptr = (uintptr_t) clear_ptag(v);
+          if (in_young_space(ptr)) {
+            pass_the_remember_set_count++;
+            generational_forward_count++;
+            uintptr_t to = copy_for_minor(ptr);
+            if (to != ptr)
+              v = put_ptag(to, get_ptag(v));
+          }
+        }
+#ifdef GIY_FUSED_TEMPORAL
+        dp[i] = (long long) v;   // test: same single pass, but normal stores
+#else
+        _mm_stream_si64(dp + i, (long long) v);
+#endif
+      }
+      size_t total_words = (size_t) align_bytes / sizeof(long long);
+      for (size_t w = hdr_words + slots; w < total_words; w++)
+        _mm_stream_si64(d + w, s[w]);
+      used_nt_store = true;
+      g_used_nt_old_store = true;
+      continue;
+    }
+#endif
+#if defined(GIY_FUSED_SMALL) && USE_GIYSB && GIYSB_TINY_DIRECT_STAGING && \
+    (defined(__x86_64__) || defined(__i386__))
+    // Test switch: small JSObject / array body in ONE pass (like the large array path).
+    // Each word of the young object is read once; JSValue slots and the shape pointer
+    // are forwarded, and the patched word is written to the staging buffer
+    // (GIY_FUSED_SMALL) or straight to old space with NT stores (GIY_FUSED_SMALL_NT).
+    // The young object itself is not patched.
+    if ((size_t) align_bytes <= (size_t) GIYSB_TINY_OBJECT_MAX_BYTES &&
+        giy_fused_small_kind(type) != 0) {
+      uintptr_t dst_payload = src_hdr->forwarding_pointer;
+      object_header *dst_hdr = ((object_header *) dst_payload) - 1;
+      size_t total_words = (size_t) align_bytes / sizeof(long long);
+#ifdef GIY_FUSED_SMALL_NT
+      long long *d = (long long *) dst_hdr;
+      giy_fused_emit<true>(d, src_hdr, type, total_words);
+      used_nt_store = true;
+      g_used_nt_old_store = true;
+#else
+      uintptr_t dst = (uintptr_t) dst_hdr;
+      if (g_giysb_staging_used != 0 &&
+          (g_giysb_staging_expected != dst ||
+           g_giysb_staging_used + (size_t) align_bytes > g_giysb_staging_capacity))
+        giysb_flush_staging(&used_nt_store, true);
+      if (g_giysb_staging_used == 0) {
+        g_giysb_staging_dst = dst;
+        g_giysb_staging_expected = dst;
+      }
+      long long *d = (long long *) (g_giysb_staging_buffer + g_giysb_staging_used);
+      giy_fused_emit<false>(d, src_hdr, type, total_words);
+      g_giysb_staging_used += (size_t) align_bytes;
+      g_giysb_staging_expected += (size_t) align_bytes;
+#ifdef GIYSB_STAGING_TRICKLE
+      giysb_staging_trickle(&used_nt_store);
+#endif
+#endif
+      continue;
+    }
+#endif
     // Traverse children and directly patch young in-object slots before memcpy.
     edge_log_reset();
     giy_process_young_node<GiYReserveTracer>(type, src_payload);
@@ -3782,9 +4250,27 @@ static void giy_traverse_stack_and_copy() {
 			object_header *dst_hdr = ((object_header *) dst_payload) - 1;
 
 #if USE_GIYSB && GIYSB_TINY_BATCH
+#ifdef GIY_GC_FASTPATH
+	    if ((size_t) align_bytes <= (size_t) GIYSB_TINY_OBJECT_MAX_BYTES) {
+#else
 	    if (giysb_is_tiny_destination((const void *) dst_hdr,
 	                                   (size_t) align_bytes)) {
-	      // Tiny objects are materialized after the LIFO traversal finishes.
+#endif
+#if GIYSB_TINY_DIRECT_STAGING
+	      // FIFO: copy the patched tiny object straight into the staging buffer.
+	      giysb_append_tiny_direct((object_header *) dst_hdr,
+	                               (const object_header *) src_hdr,
+	                               (size_t) align_bytes,
+	                               &used_nt_store);
+#elif GIYSB_TINY_DIRECT_NT
+	      // FIFO: copy the patched tiny object straight to DRAM using NT store.
+	      giy_nt_copy_live_object_forced((void *) dst_hdr,
+	                                     (const void *) src_hdr,
+	                                     (size_t) align_bytes,
+	                                     &used_nt_store);
+#else
+	      // Table mode: tiny objects are materialized after traversal finishes.
+#endif
 	    } else {
 	      giy_nt_copy_live_object_forced((void *) dst_hdr,
 	                                     (const void *) src_hdr,
@@ -3859,9 +4345,28 @@ static void giy_traverse_stack_and_copy() {
 #endif
 #endif
 #if USE_GIYSB && GIYSB_TINY_BATCH
+#if GIYSB_TINY_DIRECT_STAGING
+  giysb_flush_staging(&used_nt_store, false);  // flush staging tail
+#elif GIYSB_TINY_DIRECT_NT
+  // nothing to flush in direct-nt mode
+#else
   giysb_flush_tiny_table(&used_nt_store);
 #endif
+#endif
+#if defined(GIY_POPULATE_AHEAD) && defined(GIY_POPULATE_BEFORE_FENCE) && USE_GIYSB
+  // test switch: run the populate check before the sfence instead of after it
+  if (g_giysb_old.initialized)
+    giy_populate_ahead();
+#endif
   giy_finish_local_nt_stores(&used_nt_store);
+#if defined(GIY_GC_FASTPATH) && USE_GIYSB
+  if (g_giysb_old.initialized)
+    giysb_refresh_dram_available();
+#endif
+#if defined(GIY_POPULATE_AHEAD) && !defined(GIY_POPULATE_BEFORE_FENCE) && USE_GIYSB
+  if (g_giysb_old.initialized)
+    giy_populate_ahead();
+#endif
 	  giy_profile_current_cell_type = GIY_PROFILE_CELL_TYPES;
 #if GIY_AS_UPDATE && defined(ALLOC_SITE_CACHE)
   if (!g_old_guard_active)
@@ -3900,7 +4405,9 @@ void giy_print_profile() {
     printf("GiYSB tiny table bytes:%zu\n", (size_t) GIYSB_TINY_TABLE_BYTES);
 #if GIYSB_TINY_BATCH
     printf("GiYSB tiny max:      %zu\n", (size_t) GIYSB_TINY_OBJECT_MAX_BYTES);
-    printf("GiYSB tiny policy:   staging-only forced NT\n");
+    printf("GiYSB tiny policy:   %s\n",
+           GIYSB_TINY_DIRECT_STAGING ? "staging-only forced NT" :
+           (GIYSB_TINY_DIRECT_NT ? "direct-nt forced NT" : "table-deferred forced NT"));
 #else
     printf("GiYSB small max:     %zu\n", (size_t) GIYSB_SMALL_OBJECT_MAX_BYTES);
     printf("GiYSB tiny policy:   place-only\n");
@@ -4378,7 +4885,22 @@ void giy_weak_clear(Context *ctx) {
   // correct requires old reads, so GiY ends the strict core guard here.
   giy_old_guard_set_phase("weak_clear_generic_old_metadata");
   giy_old_guard_end();
+#if defined(GIY_ONE_IC_PASS) && defined(INLINE_CACHE)
+  // Same as weak_clear<GiYWeakTracer>(ctx), but without its inline-cache walk:
+  // giy_patch_live_inline_cache() below makes the same "is pm marked" check
+  // (and clears dead entries) anyway, so walking all inline caches twice per
+  // minor GC is wasted work.
+#ifdef HC_SKIP_INTERNAL
+  weak_clear_property_maps<GiYWeakTracer>();
+#endif
+#ifdef WEAK_SHAPE_LIST
+  weak_clear_shapes<GiYWeakTracer>();
+#endif
+  weak_clear_StrTable<GiYWeakTracer>(&string_table);
+  the_context->exhandler_pool = NULL;
+#else
   weak_clear<GiYWeakTracer>(ctx);
+#endif
 #ifdef INLINE_CACHE
   giy_patch_live_inline_cache(ctx);
 #endif

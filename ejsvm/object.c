@@ -25,6 +25,15 @@ static void object_grow_shape(Context *ctx, JSValue obj, Shape *os);
 static void hcprof_add_root_property_map(PropertyMap *pm);
 #endif /* HC_PROF */
 
+#ifdef HC_TRANSIENT_PROF
+long hc_transient_walks = 0, hc_transient_sets = 0, hc_transient_sets_new = 0;
+__attribute__((destructor)) static void hc_transient_report(void)
+{
+  printf("HC transient: set_prop walks=%ld, weak_clear sets=%ld (newly set %ld)\n",
+         hc_transient_walks, hc_transient_sets, hc_transient_sets_new);
+}
+#endif /* HC_TRANSIENT_PROF */
+
 /* Profiling */
 static inline void hcprof_enter_shape(Shape *os)
 {
@@ -185,6 +194,9 @@ void set_prop_(Context *ctx, JSValue obj, JSValue name, JSValue v,
 #ifdef HC_SKIP_INTERNAL
       /* If the next property map is transient, take the next */
       while (next_pm->transient) {
+#ifdef HC_TRANSIENT_PROF
+        { extern long hc_transient_walks; hc_transient_walks++; }
+#endif
         HashTransitionIterator iter =
           createHashTransitionIterator(next_pm->map);
         HashTransitionCell *cell;

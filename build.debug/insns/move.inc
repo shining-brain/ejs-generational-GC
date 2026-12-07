@@ -8,8 +8,8 @@ TLmove_string:
 TLmove_regexp:
 TLmove_fixnum:
 TLmove_iterator:
-TLmove_function:
 TLmove_builtin:
+TLmove_function:
 TLmove_array:
 TLmove_special:
 TLmove_any:
@@ -17,7 +17,7 @@ TLmove_flonum:
 TLmove_number_object:
 TLmove_string_object:
 TLmove_simple_object:
-{ // normal_builtin vmgen.newsynth.DecisionDiagram$Leaf@54
+{ // normal_function vmgen.newsynth.DecisionDiagram$Leaf@54
 
 /*
    move dst src

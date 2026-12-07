@@ -26,7 +26,7 @@ TLnew_regexp:
 TLnew_simple_object:
 TLnew_special:
 TLnew_string:
-{ // normal_string vmgen.newsynth.DecisionDiagram$Leaf@435
+{ // normal_fixnum vmgen.newsynth.DecisionDiagram$Leaf@54
 
 dst = JS_UNDEFINED;
 /* Local Variables:      */
@@ -37,7 +37,7 @@ dst = JS_UNDEFINED;
 }
 break;
 case TV_GENERIC:
-Lnew2:switch((unsigned int) get_htag(con).v){ // vmgen.newsynth.DecisionDiagram$HTNode@173c(2)
+Lnew2:switch((unsigned int) get_htag(con).v){ // vmgen.newsynth.DecisionDiagram$HTNode@41d(2)
 case HTAGV_SIMPLE_OBJECT:
 case 5:
 case 4:
@@ -58,7 +58,7 @@ break;
 case HTAGV_FUNCTION:
 Lnew3:
 TLnew_function:
-{ // normal_function vmgen.newsynth.DecisionDiagram$Leaf@1f5d
+{ // normal_function vmgen.newsynth.DecisionDiagram$Leaf@1c49
 
   JSValue obj;
   save_context();
@@ -67,7 +67,7 @@ TLnew_function:
   update_context();
 }
 break;
-}// vmgen.newsynth.DecisionDiagram$HTNode@173c
+}// vmgen.newsynth.DecisionDiagram$HTNode@41d
 break;
 } // vmgen.newsynth.DecisionDiagram$PTNode@550
 #undef dst

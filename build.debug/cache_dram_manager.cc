@@ -65,6 +65,10 @@ int gc_pmu_fd_instructions = -1;
 long long total_gc_cache_misses = 0;
 long long total_gc_cache_references = 0;
 long long total_gc_instructions = 0;
+// Always-on counters: snapshot at each GC-window start (to derive GC-window totals).
+long long gc_pmu_snap_misses = 0;
+long long gc_pmu_snap_references = 0;
+long long gc_pmu_snap_instructions = 0;
 int gc_pmu_sampled_gc_count = 0;
 int gc_pmu_init_errno = 0;
 int gc_pmu_perf_event_paranoid = -999;
@@ -118,6 +122,29 @@ static int gc_open_hw_cache_counter(int cache_id, int op_id, int result_id)
 #endif
 }
 
+/* Open a raw core-PMU event by its (event_select | umask<<8) encoding.
+ * Used for L2 events that have no generic perf alias (Skylake-SP / W-2235):
+ *   0x1FF1 = L2_LINES_IN.ALL              (lines filled into L2 = pollution)
+ *   0x2224 = L2_RQSTS.RFO_MISS            (store/RFO L2 misses = write pollution)
+ *   0x2124 = L2_RQSTS.DEMAND_DATA_RD_MISS (demand-load L2 read misses) */
+static int gc_open_raw_counter(unsigned long long config)
+{
+#ifdef __linux__
+    struct perf_event_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.type = PERF_TYPE_RAW;
+    attr.size = sizeof(attr);
+    attr.config = config;
+    attr.disabled = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv = 1;
+    return gc_perf_event_open(&attr, 0, -1, -1, 0);
+#else
+    (void) config;
+    return -1;
+#endif
+}
+
 static int gc_read_perf_event_paranoid(void)
 {
 #ifdef __linux__
@@ -151,27 +178,22 @@ static void gc_pmu_init_once(void)
     int saved_errno = 0;
     gc_pmu_perf_event_paranoid = gc_read_perf_event_paranoid();
 
-    gc_pmu_fd_cache_misses = gc_open_hw_counter(PERF_COUNT_HW_CACHE_MISSES);
-    if (gc_pmu_fd_cache_misses < 0) {
-        if (errno != 0)
-            saved_errno = errno;
-        gc_pmu_fd_cache_misses = gc_open_hw_cache_counter(
-            PERF_COUNT_HW_CACHE_LL,
-            PERF_COUNT_HW_CACHE_OP_READ,
-            PERF_COUNT_HW_CACHE_RESULT_MISS);
-    }
+    /* Measure L2 (private, per-core) cache behaviour: the young generation
+     * lives in L2, so pollution = old-space lines filled into L2. We reuse the
+     * three counter slots for the three L2 raw events (event_select|umask<<8):
+     *   misses     -> L2_LINES_IN.ALL              (0x1FF1) total pollution
+     *   references -> L2_RQSTS.RFO_MISS            (0x2224) write (store/RFO) pollution
+     *   instructions-> L2_RQSTS.DEMAND_DATA_RD_MISS (0x2124) demand read misses
+     * Only 4 general-purpose PMCs exist, so keep it at 3 events (no multiplexing). */
+    gc_pmu_fd_cache_misses     = gc_open_raw_counter(0x1FF1ULL);
+    if (gc_pmu_fd_cache_misses < 0 && errno != 0)
+        saved_errno = errno;
 
-    gc_pmu_fd_cache_references = gc_open_hw_counter(PERF_COUNT_HW_CACHE_REFERENCES);
-    if (gc_pmu_fd_cache_references < 0) {
-        if (errno != 0)
-            saved_errno = errno;
-        gc_pmu_fd_cache_references = gc_open_hw_cache_counter(
-            PERF_COUNT_HW_CACHE_LL,
-            PERF_COUNT_HW_CACHE_OP_READ,
-            PERF_COUNT_HW_CACHE_RESULT_ACCESS);
-    }
+    gc_pmu_fd_cache_references = gc_open_raw_counter(0x2224ULL);
+    if (gc_pmu_fd_cache_references < 0 && errno != 0)
+        saved_errno = errno;
 
-    gc_pmu_fd_instructions = gc_open_hw_counter(PERF_COUNT_HW_INSTRUCTIONS);
+    gc_pmu_fd_instructions     = gc_open_raw_counter(0x2124ULL);
     if (gc_pmu_fd_instructions < 0 && errno != 0)
         saved_errno = errno;
 
@@ -180,6 +202,19 @@ static void gc_pmu_init_once(void)
                         gc_pmu_fd_instructions >= 0);
     if (!gc_pmu_supported)
         gc_pmu_init_errno = saved_errno;
+    if (gc_pmu_supported) {
+        /* Enable counters ONCE, for the whole program run (always-on). GC-window
+         * totals are derived from snapshots at GC boundaries; whole-program totals
+         * are read at exit; mutator = whole - GC-window (same PMU-on condition, so
+         * the per-GC read overhead is present in both and cancels on subtraction). */
+        int fds[3] = { gc_pmu_fd_cache_misses, gc_pmu_fd_cache_references, gc_pmu_fd_instructions };
+        for (int i = 0; i < 3; i++) {
+            if (fds[i] >= 0) {
+                ioctl(fds[i], PERF_EVENT_IOC_RESET, 0);
+                ioctl(fds[i], PERF_EVENT_IOC_ENABLE, 0);
+            }
+        }
+    }
 #else
     gc_pmu_supported = 0;
 #endif
@@ -213,22 +248,39 @@ static inline long long gc_pmu_counter_stop_and_read(int fd)
 #endif
 }
 
+/* Read a still-running (enabled) counter without disabling it. Used by the
+ * always-on / snapshot scheme so counting continues across GC boundaries. */
+static inline long long gc_pmu_counter_read(int fd)
+{
+#ifdef __linux__
+    long long value = 0;
+    if (fd < 0)
+        return 0;
+    if (read(fd, &value, sizeof(value)) != (ssize_t) sizeof(value))
+        return 0;
+    return value;
+#else
+    (void) fd;
+    return 0;
+#endif
+}
+
 static void gc_pmu_start_window(void)
 {
     if (!gc_pmu_supported)
         return;
-    gc_pmu_counter_start(gc_pmu_fd_cache_misses);
-    gc_pmu_counter_start(gc_pmu_fd_cache_references);
-    gc_pmu_counter_start(gc_pmu_fd_instructions);
+    gc_pmu_snap_misses      = gc_pmu_counter_read(gc_pmu_fd_cache_misses);
+    gc_pmu_snap_references   = gc_pmu_counter_read(gc_pmu_fd_cache_references);
+    gc_pmu_snap_instructions = gc_pmu_counter_read(gc_pmu_fd_instructions);
 }
 
 static void gc_pmu_stop_window(void)
 {
     if (!gc_pmu_supported)
         return;
-    total_gc_cache_misses += gc_pmu_counter_stop_and_read(gc_pmu_fd_cache_misses);
-    total_gc_cache_references += gc_pmu_counter_stop_and_read(gc_pmu_fd_cache_references);
-    total_gc_instructions += gc_pmu_counter_stop_and_read(gc_pmu_fd_instructions);
+    total_gc_cache_misses     += gc_pmu_counter_read(gc_pmu_fd_cache_misses)     - gc_pmu_snap_misses;
+    total_gc_cache_references += gc_pmu_counter_read(gc_pmu_fd_cache_references) - gc_pmu_snap_references;
+    total_gc_instructions     += gc_pmu_counter_read(gc_pmu_fd_instructions)     - gc_pmu_snap_instructions;
     gc_pmu_sampled_gc_count++;
 }
 
@@ -1177,19 +1229,22 @@ static void print_gc_status(){
 #endif
     } else {
         printf("PMU-sampled GC:      %d / %d\n", gc_pmu_sampled_gc_count, minor_gc_count);
-        if (gc_pmu_fd_cache_misses >= 0) {
-            printf("cache-misses:        %lld\n", total_gc_cache_misses);
-            if (minor_gc_count > 0)
-                printf("  Avg per GC:        %.1f\n", (double) total_gc_cache_misses / minor_gc_count);
-        }
+        /* Always-on counters. whole = read now; gc = accumulated GC-window deltas;
+         * mutator = whole - gc (same PMU-on condition, per-GC read overhead cancels).
+         * L2 events: misses=L2_LINES_IN.ALL  references=L2_RQSTS.RFO_MISS
+         *            instructions=L2_RQSTS.DEMAND_DATA_RD_MISS */
+        long long whole_li  = gc_pmu_counter_read(gc_pmu_fd_cache_misses);
+        long long whole_rfo = gc_pmu_counter_read(gc_pmu_fd_cache_references);
+        long long whole_rd  = gc_pmu_counter_read(gc_pmu_fd_instructions);
+        if (gc_pmu_fd_cache_misses >= 0)
+            printf("L2_LINES_IN.ALL      whole=%lld  gc=%lld  mutator=%lld\n",
+                   whole_li, total_gc_cache_misses, whole_li - total_gc_cache_misses);
         if (gc_pmu_fd_cache_references >= 0)
-            printf("cache-references:    %lld\n", total_gc_cache_references);
-        if (gc_pmu_fd_cache_misses >= 0 && gc_pmu_fd_cache_references >= 0 && total_gc_cache_references > 0)
-            printf("cache-miss rate:     %.2f%%\n", 100.0 * total_gc_cache_misses / total_gc_cache_references);
+            printf("L2_RFO_MISS(write)   whole=%lld  gc=%lld  mutator=%lld\n",
+                   whole_rfo, total_gc_cache_references, whole_rfo - total_gc_cache_references);
         if (gc_pmu_fd_instructions >= 0)
-            printf("instructions:        %lld\n", total_gc_instructions);
-        if (gc_pmu_fd_cache_misses >= 0 && gc_pmu_fd_instructions >= 0 && total_gc_instructions > 0)
-            printf("cache MPKI:          %.3f\n", 1000.0 * total_gc_cache_misses / total_gc_instructions);
+            printf("L2_DEMAND_RD_MISS    whole=%lld  gc=%lld  mutator=%lld\n",
+                   whole_rd, total_gc_instructions, whole_rd - total_gc_instructions);
     }
     
     printf("\n========================================\n");

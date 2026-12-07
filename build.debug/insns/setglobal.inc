@@ -3,8 +3,8 @@
 
 DEFLABEL(HEAD):
 INSN_COUNT2(setglobal,prop,src);Lsetglobal0:
-TLsetglobal_any_string:
 TLsetglobal_any_string_object:
+TLsetglobal_any_string:
 TLsetglobal_any_builtin:
 TLsetglobal_any_iterator:
 TLsetglobal_any_special:
@@ -15,8 +15,8 @@ TLsetglobal_any_array:
 TLsetglobal_any_any:
 TLsetglobal_any_simple_object:
 TLsetglobal_any_flonum:
-TLsetglobal_any_regexp:
 TLsetglobal_any_number_object:
+TLsetglobal_any_regexp:
 switch((unsigned int) get_ptag(prop).v){ // vmgen.newsynth.DecisionDiagram$PTNode@550(2)
 case TV_FLONUM:
 case TV_SPECIAL:
@@ -33,13 +33,13 @@ TLsetglobal_flonum_string_object:
 TLsetglobal_iterator_function:
 TLsetglobal_function_iterator:
 TLsetglobal_string_object_number_object:
-TLsetglobal_fixnum_regexp:
 TLsetglobal_iterator_any:
 TLsetglobal_array_any:
 TLsetglobal_special_function:
+TLsetglobal_fixnum_regexp:
 TLsetglobal_simple_object_regexp:
-TLsetglobal_iterator_builtin:
 TLsetglobal_array_fixnum:
+TLsetglobal_iterator_builtin:
 TLsetglobal_string_object_array:
 TLsetglobal_boolean_object_special:
 TLsetglobal_string_object_builtin:
@@ -51,16 +51,16 @@ TLsetglobal_boolean_object_iterator:
 TLsetglobal_array_number_object:
 TLsetglobal_function_boolean_object:
 TLsetglobal_special_string_object:
-TLsetglobal_flonum_flonum:
 TLsetglobal_fixnum_special:
+TLsetglobal_flonum_flonum:
 TLsetglobal_simple_object_special:
 TLsetglobal_string_object_special:
 TLsetglobal_boolean_object_builtin:
 TLsetglobal_builtin_regexp:
 TLsetglobal_special_any:
 TLsetglobal_number_object_array:
-TLsetglobal_regexp_function:
 TLsetglobal_boolean_object_string_object:
+TLsetglobal_regexp_function:
 TLsetglobal_iterator_regexp:
 TLsetglobal_function_flonum:
 TLsetglobal_function_special:
@@ -77,8 +77,8 @@ TLsetglobal_special_simple_object:
 TLsetglobal_regexp_fixnum:
 TLsetglobal_function_string:
 TLsetglobal_iterator_string:
-TLsetglobal_number_object_boolean_object:
 TLsetglobal_builtin_builtin:
+TLsetglobal_number_object_boolean_object:
 TLsetglobal_flonum_regexp:
 TLsetglobal_special_fixnum:
 TLsetglobal_flonum_iterator:
@@ -88,8 +88,8 @@ TLsetglobal_regexp_flonum:
 TLsetglobal_boolean_object_string:
 TLsetglobal_flonum_simple_object:
 TLsetglobal_flonum_array:
-TLsetglobal_function_simple_object:
 TLsetglobal_special_flonum:
+TLsetglobal_function_simple_object:
 TLsetglobal_function_builtin:
 TLsetglobal_flonum_fixnum:
 TLsetglobal_simple_object_number_object:
@@ -99,24 +99,24 @@ TLsetglobal_simple_object_iterator:
 TLsetglobal_flonum_number_object:
 TLsetglobal_number_object_regexp:
 TLsetglobal_function_any:
-TLsetglobal_regexp_special:
 TLsetglobal_fixnum_simple_object:
+TLsetglobal_regexp_special:
 TLsetglobal_string_object_any:
 TLsetglobal_fixnum_number_object:
 TLsetglobal_boolean_object_number_object:
 TLsetglobal_string_object_string:
-TLsetglobal_regexp_builtin:
 TLsetglobal_string_object_simple_object:
+TLsetglobal_regexp_builtin:
 TLsetglobal_number_object_simple_object:
 TLsetglobal_special_boolean_object:
 TLsetglobal_fixnum_function:
-TLsetglobal_simple_object_fixnum:
 TLsetglobal_function_number_object:
+TLsetglobal_simple_object_fixnum:
 TLsetglobal_function_array:
 TLsetglobal_string_object_iterator:
 TLsetglobal_simple_object_flonum:
-TLsetglobal_fixnum_iterator:
 TLsetglobal_special_builtin:
+TLsetglobal_fixnum_iterator:
 TLsetglobal_array_boolean_object:
 TLsetglobal_fixnum_string:
 TLsetglobal_builtin_flonum:
@@ -142,9 +142,9 @@ TLsetglobal_string_object_boolean_object:
 TLsetglobal_flonum_boolean_object:
 TLsetglobal_number_object_function:
 TLsetglobal_array_regexp:
+TLsetglobal_string_object_function:
 TLsetglobal_special_regexp:
 TLsetglobal_array_function:
-TLsetglobal_string_object_function:
 TLsetglobal_simple_object_simple_object:
 TLsetglobal_fixnum_string_object:
 TLsetglobal_simple_object_any:
@@ -154,18 +154,18 @@ TLsetglobal_fixnum_boolean_object:
 TLsetglobal_builtin_iterator:
 TLsetglobal_flonum_special:
 TLsetglobal_function_string_object:
-TLsetglobal_iterator_fixnum:
 TLsetglobal_simple_object_function:
+TLsetglobal_iterator_fixnum:
 TLsetglobal_flonum_any:
-TLsetglobal_string_object_regexp:
 TLsetglobal_fixnum_array:
+TLsetglobal_string_object_regexp:
 TLsetglobal_boolean_object_fixnum:
 TLsetglobal_number_object_any:
-TLsetglobal_number_object_special:
 TLsetglobal_iterator_flonum:
+TLsetglobal_number_object_special:
 TLsetglobal_function_regexp:
-TLsetglobal_function_fixnum:
 TLsetglobal_builtin_simple_object:
+TLsetglobal_function_fixnum:
 TLsetglobal_flonum_string:
 TLsetglobal_boolean_object_flonum:
 TLsetglobal_special_string:
@@ -176,8 +176,8 @@ TLsetglobal_array_builtin:
 TLsetglobal_iterator_array:
 TLsetglobal_iterator_string_object:
 TLsetglobal_number_object_iterator:
-TLsetglobal_simple_object_builtin:
 TLsetglobal_flonum_builtin:
+TLsetglobal_simple_object_builtin:
 TLsetglobal_simple_object_string_object:
 TLsetglobal_array_simple_object:
 TLsetglobal_number_object_string:
@@ -187,12 +187,12 @@ TLsetglobal_simple_object_string:
 TLsetglobal_builtin_function:
 TLsetglobal_array_special:
 TLsetglobal_fixnum_fixnum:
-TLsetglobal_array_iterator:
 TLsetglobal_string_object_fixnum:
+TLsetglobal_array_iterator:
 TLsetglobal_regexp_iterator:
 TLsetglobal_regexp_string_object:
 TLsetglobal_number_object_builtin:
-{ // normal_simple_object normal_regexp vmgen.newsynth.DecisionDiagram$Leaf@16
+{ // normal_special normal_string_object vmgen.newsynth.DecisionDiagram$Leaf@16
 
   LOG_EXIT("SETGLOBAL with non-string variable name\n");
 /* Local Variables:      */
@@ -221,7 +221,7 @@ TLsetglobal_string_string_object:
 TLsetglobal_string_boolean_object:
 TLsetglobal_string_number_object:
 TLsetglobal_string_string:
-{ // normal_string normal_regexp vmgen.newsynth.DecisionDiagram$Leaf@54
+{ // normal_string normal_boolean_object vmgen.newsynth.DecisionDiagram$Leaf@79b
 
 /*
    setglobal s src

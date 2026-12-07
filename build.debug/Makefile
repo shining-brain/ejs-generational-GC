@@ -20,7 +20,7 @@ SUPERINSNTYPE = 4
 # CXXFLAGS for C++ compiler
 # CPPFLAGS for C and  C++ compilers and preprocessor
 
-CPPFLAGS = -O2 -DNDEBUG -UDEBUG $(HEAPSIZE)
+CPPFLAGS = -O2 -DNDEBUG -UDEBUG $(HEAPSIZE) -DCHENEY_LOCAL_PADDING_BYTES=122880
 # CPPFLAGS = -Os -DNDEBUG -UDEBUG $(HEAPSIZE)
 # CPPFLAGS = -O0 -g -DDEBUG $(HEAPSIZE)
 CFLAGS +=
@@ -96,7 +96,9 @@ CPPFLAGS       += -DUSE_SBC
 ## GC collects internal nodes in hidden class graph
 CPPFLAGS       += -DHC_SKIP_INTERNAL
 ## cache shapes at allocation site
-CPPFLAGS       += -DALLOC_SITE_CACHE
+## DISABLED for the cache-mechanism experiment (born-big off in both collectors,
+## so GiYSBF and Cheney allocate identically and trigger the same GC count).
+# CPPFLAGS       += -DALLOC_SITE_CACHE
 ## GC collects unused shapes (effective if ALLOC_SITE_CACHE is specified)
 CPPFLAGS       += -DWEAK_SHAPE_LIST
 ## use inlne cache

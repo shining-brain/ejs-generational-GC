@@ -3,13 +3,13 @@
 
 DEFLABEL(HEAD):
 INSN_COUNT1(makeiterator,obj);Lmakeiterator0:
-TLmakeiterator_string:
 TLmakeiterator_builtin:
+TLmakeiterator_string:
 TLmakeiterator_iterator:
 TLmakeiterator_regexp:
 TLmakeiterator_flonum:
-TLmakeiterator_boolean_object:
 TLmakeiterator_number_object:
+TLmakeiterator_boolean_object:
 TLmakeiterator_function:
 TLmakeiterator_simple_object:
 TLmakeiterator_array:
@@ -17,7 +17,7 @@ TLmakeiterator_special:
 TLmakeiterator_fixnum:
 TLmakeiterator_string_object:
 TLmakeiterator_any:
-{ // normal_builtin vmgen.newsynth.DecisionDiagram$Leaf@54
+{ // normal_function vmgen.newsynth.DecisionDiagram$Leaf@54
 
 /*
    makeiterator obj dst

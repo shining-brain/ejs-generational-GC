@@ -12,9 +12,9 @@ default:
 case TV_GENERIC:
 Lgetglobal1:
 TLgetglobal_builtin:
-TLgetglobal_special:
-TLgetglobal_array:
 TLgetglobal_flonum:
+TLgetglobal_array:
+TLgetglobal_special:
 TLgetglobal_string_object:
 TLgetglobal_boolean_object:
 TLgetglobal_simple_object:
@@ -23,7 +23,7 @@ TLgetglobal_regexp:
 TLgetglobal_fixnum:
 TLgetglobal_number_object:
 TLgetglobal_function:
-{ // normal_regexp vmgen.newsynth.DecisionDiagram$Leaf@435
+{ // normal_builtin vmgen.newsynth.DecisionDiagram$Leaf@54
 
   LOG_EXIT("GETGLOBAL with non-stirng variable name\n");
 /* Local Variables:      */
@@ -39,7 +39,7 @@ case 2:
 case 1:
 Lgetglobal2:
 TLgetglobal_string:
-{ // normal_string vmgen.newsynth.DecisionDiagram$Leaf@1f5d
+{ // normal_string vmgen.newsynth.DecisionDiagram$Leaf@1c49
 
 /*
    getglobal dst reg

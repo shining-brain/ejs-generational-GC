@@ -15,9 +15,9 @@ TLjumptrue_any:
 TLjumptrue_boolean_object:
 TLjumptrue_function:
 TLjumptrue_special:
-TLjumptrue_fixnum:
 TLjumptrue_iterator:
-{ // normal_flonum vmgen.newsynth.DecisionDiagram$Leaf@54
+TLjumptrue_fixnum:
+{ // normal_builtin vmgen.newsynth.DecisionDiagram$Leaf@54
 
 /*
    jumptrue src disp
